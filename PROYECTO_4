@@ -1,5 +1,4 @@
 
-
 #include <Arduino.h>
 #include "BluetoothSerial.h"
 
@@ -61,6 +60,14 @@ bool trigActivo = false;
 uint32_t inicioTrig = 0;
 
 // =====================================
+// FRENADO AUTOMATICO
+// =====================================
+#define DISTANCIA_FRENO_CM 10     // frena a 10 cm o menos
+#define DISTANCIA_LIBERAR_CM 15   // vuelve a permitir avanzar desde 15 cm
+
+bool obstaculo = false;
+
+// =====================================
 // CONFIGURACION PWM
 // =====================================
 #define PWM_FREQ 20000
@@ -119,8 +126,10 @@ void controlarMotor(int pwm, int in1, int in2,
   }
 
   else {
-    digitalWrite(in1, LOW);
-    digitalWrite(in2, LOW);
+    // Freno activo (corto) del TB6612FNG: la rueda se detiene
+    // en vez de girar libre por inercia
+    digitalWrite(in1, HIGH);
+    digitalWrite(in2, HIGH);
   }
 
   ledcWrite(pwm, abs(valor));
@@ -206,8 +215,22 @@ void mover(int izq, int der) {
   Serial.println("]");
 }
 
-void avanzar() {
+// Devuelve true si realmente empezo a avanzar
+bool avanzar() {
+
+  if (obstaculo) {
+
+    Serial.println("AVANCE BLOQUEADO: OBSTACULO A MENOS DE 10 CM");
+
+    if (SerialBT.hasClient()) {
+      SerialBT.println("OBS");
+    }
+
+    return false;
+  }
+
   mover(1, 1);
+  return true;
 }
 
 void retroceder() {
@@ -345,6 +368,48 @@ void actualizarDistancia() {
 }
 
 // =====================================
+// FRENADO AUTOMATICO POR OBSTACULO
+// Funciona en paralelo a los controles manuales:
+// solo bloquea el AVANCE; retroceder y girar
+// siguen disponibles para salir del obstaculo.
+// =====================================
+void verificarObstaculo() {
+
+  bool estabaBloqueado = obstaculo;
+
+  if (distanciaCM > 0 && distanciaCM <= DISTANCIA_FRENO_CM) {
+    obstaculo = true;
+  }
+  else if (distanciaCM >= DISTANCIA_LIBERAR_CM) {
+    obstaculo = false;
+  }
+  // con -1 (sin eco) se mantiene el estado anterior
+
+  if (!estabaBloqueado && obstaculo) {
+    Serial.print("OBSTACULO DETECTADO A ");
+    Serial.print(distanciaCM);
+    Serial.println(" cm");
+  }
+
+  if (estabaBloqueado && !obstaculo) {
+    Serial.println("CAMINO LIBRE: AVANCE PERMITIDO");
+  }
+
+  bool avanzando = (dirIzq > 0 && dirDer > 0);
+
+  if (obstaculo && avanzando) {
+
+    detener();
+
+    Serial.println("FRENADO AUTOMATICO");
+
+    if (SerialBT.hasClient()) {
+      SerialBT.println("OBS");
+    }
+  }
+}
+
+// =====================================
 // ENVIAR DISTANCIA POR BLUETOOTH
 // =====================================
 void enviarDistancia() {
@@ -394,8 +459,7 @@ void procesarByte(int b) {
   switch (b) {
 
     case 1:
-      avanzar();
-      Serial.println("AVANZANDO");
+      if (avanzar()) Serial.println("AVANZANDO");
       break;
 
     case 2:
@@ -440,8 +504,7 @@ void procesarComando(String comando) {
   if (comando.length() == 0) return;
 
   if (comando == "F") {
-    avanzar();
-    Serial.println("AVANZANDO");
+    if (avanzar()) Serial.println("AVANZANDO");
   }
 
   else if (comando == "B") {
@@ -485,6 +548,9 @@ void procesarComando(String comando) {
     Serial.println("S = STOP");
     Serial.println("V0-V255 = VELOCIDAD");
     Serial.println("+ / - = AJUSTAR VELOCIDAD");
+    Serial.print("FRENO AUTOMATICO A ");
+    Serial.print(DISTANCIA_FRENO_CM);
+    Serial.println(" cm");
   }
 
   else {
@@ -552,6 +618,9 @@ void setup() {
   Serial.println(" BLUETOOTH + HC-SR04");
   Serial.print(" Bluetooth: ");
   Serial.println(NOMBRE_BT);
+  Serial.print(" Freno automatico: ");
+  Serial.print(DISTANCIA_FRENO_CM);
+  Serial.println(" cm");
   Serial.println("==============================");
 }
 
@@ -576,6 +645,7 @@ void loop() {
 
   actualizarTrigger();
   actualizarDistancia();
+  verificarObstaculo();   // frenado automatico
   enviarDistancia();
 
   static bool eraConectado = false;
@@ -593,4 +663,3 @@ void loop() {
 
   actualizarRampa();
 }
-
