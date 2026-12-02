@@ -1,0 +1,804 @@
+// =====================================================================
+//  ROBOT SUMO ESP32 - 4 RUEDAS (2 x TB6612FNG)
+//  Base: control manual por Bluetooth Classic (App Inventor)
+//  Añadido: modo AUTOMATICO de combate sumo
+//    - 2 sensores IR de borde (suelo negro / borde blanco)
+//    - sensor laser ToF VL53L0X frontal (detecta al rival)
+//    - maquina de estados: DETENIDO, INICIO, BUSCAR, ATACAR, EVADIR_BORDE
+//
+//  Libreria necesaria (Gestor de librerias): "VL53L0X" de Pololu
+// =====================================================================
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <VL53L0X.h>
+#include "BluetoothSerial.h"
+
+#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+#error Bluetooth clasico no disponible: usa un ESP32 normal (no S2/S3/C3).
+#endif
+
+BluetoothSerial SerialBT;
+#define NOMBRE_BT "RobotCar"
+
+// =====================================
+// TB6612FNG - CONTROLADOR U1
+// =====================================
+#define U1_PWMA 32
+#define U1_AIN1 25
+#define U1_AIN2 33
+#define U1_STBY 26
+
+#define U1_PWMB 12
+#define U1_BIN1 27
+#define U1_BIN2 14
+
+// =====================================
+// TB6612FNG - CONTROLADOR U2
+// =====================================
+#define U2_PWMA 0
+#define U2_AIN1 16
+#define U2_AIN2 4
+#define U2_STBY 17
+
+#define U2_PWMB 19
+#define U2_BIN1 5
+#define U2_BIN2 18
+
+// =====================================
+// SENSORES SUMO
+// =====================================
+// Sensores IR de borde (GPIO34 y 35 son solo entrada)
+#define IR_IZQ 34
+#define IR_DER 35
+
+// Nivel que entrega el modulo IR cuando ve el BORDE BLANCO.
+// La mayoria de modulos TCRT5000 dan LOW sobre superficie clara.
+// Si tu robot reacciona al reves, cambia a HIGH (usa el comando USB "D" para comprobarlo).
+#define IR_NIVEL_BORDE LOW
+
+// Sensor ToF VL53L0X (I2C)
+#define TOF_SDA 21
+#define TOF_SCL 22
+
+// =====================================
+// CONFIGURACION PWM
+// =====================================
+#define PWM_FREQ 20000
+#define PWM_RES 8
+#define PWM_MIN 60
+
+#define PASO_RAMPA 10            // rampa suave (modo manual)
+#define PASO_RAMPA_AUTO 50       // rampa rapida (modo combate)
+#define INTERVALO_RAMPA_MS 10
+
+// =====================================
+// AJUSTES DE COMBATE (modifica aqui para afinar)
+// =====================================
+#define T_INICIO_MS 5000         // cuenta atras reglamentaria antes de moverse
+#define DIST_ATAQUE_MM 450       // rival detectado si esta a menos de esta distancia
+#define INTERVALO_TOF_MS 25      // cada cuanto se consulta el ToF
+#define VEL_BUSQUEDA_PCT 60      // velocidad de busqueda (% de la velocidad del slider)
+#define VEL_EVASION 255          // velocidad al huir del borde (0-255)
+#define T_RETRO_MS 220           // retroceso al ver el borde
+#define T_GIRO_MS 280            // giro para alejarse del borde (un sensor)
+#define T_GIRO_180_MS 520        // giro cuando ven borde los dos sensores
+
+// true  = si se cae Bluetooth en modo automatico, el robot se detiene (recomendado para pruebas)
+// false = sigue peleando aunque se pierda la conexion (para competencia)
+#define DETENER_SI_BT_CAE_EN_AUTO true
+
+int velocidad = 180;
+
+int dirIzq = 0;
+int dirDer = 0;
+
+int objIzq = 0, objDer = 0;
+int actIzq = 0, actDer = 0;
+
+int pasoRampa = PASO_RAMPA;
+
+unsigned long ultimaRampa = 0;
+
+// Inversion de motores
+bool invM1A = false;
+bool invM1B = false;
+bool invM2A = false;
+bool invM2B = false;
+
+// =====================================
+// ESTADO DEL SISTEMA SUMO
+// =====================================
+enum Modo { MODO_MANUAL, MODO_AUTO };
+enum Estado { ST_DETENIDO, ST_INICIO, ST_BUSCAR, ST_ATACAR, ST_EVADIR };
+
+const char* NOMBRE_ESTADO[] = { "DETENIDO", "INICIO", "BUSCAR", "ATACAR", "EVADIR_BORDE" };
+
+Modo modo = MODO_MANUAL;
+Estado estado = ST_DETENIDO;
+
+int estrategia = 1;              // 1 = Agresiva, 2 = Barrido, 3 = Defensiva
+unsigned long tEstado = 0;       // instante en que se entro al estado actual
+
+int faseEvasion = 0;             // 0 = retroceder, 1 = girar
+int giroEvasionMs = T_GIRO_MS;
+int sentidoGiro = 1;             // +1 = derecha, -1 = izquierda
+
+VL53L0X tof;
+bool tofOk = false;
+int distanciaMm = 9999;
+bool rivalVisto = false;
+int lecturasRival = 0;
+unsigned long ultimaToF = 0;
+
+// =====================================
+// ESCALA DE VELOCIDAD
+// =====================================
+int escalar(int v) {
+  v = constrain(v, 0, 255);
+
+  if (v == 0) return 0;
+
+  return map(v, 1, 255, PWM_MIN, 255);
+}
+
+// =====================================
+// CONTROL DE MOTORES
+// =====================================
+void controlarMotor(int pwm, int in1, int in2, int valor, bool invertir) {
+
+  if (invertir) valor = -valor;
+
+  valor = constrain(valor, -255, 255);
+
+  if (valor > 0) {
+    digitalWrite(in1, HIGH);
+    digitalWrite(in2, LOW);
+  }
+  else if (valor < 0) {
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, HIGH);
+  }
+  else {
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, LOW);
+  }
+
+  ledcWrite(pwm, abs(valor));
+}
+
+void aplicarMotores(int izquierda, int derecha) {
+
+  controlarMotor(U1_PWMA, U1_AIN1, U1_AIN2, izquierda, invM1A);
+  controlarMotor(U2_PWMA, U2_AIN1, U2_AIN2, izquierda, invM2A);
+
+  controlarMotor(U1_PWMB, U1_BIN1, U1_BIN2, derecha, invM1B);
+  controlarMotor(U2_PWMB, U2_BIN1, U2_BIN2, derecha, invM2B);
+}
+
+// =====================================
+// OBJETIVO Y RAMPA
+// =====================================
+void actualizarObjetivo() {
+
+  int pwm = escalar(velocidad);
+
+  objIzq = dirIzq * pwm;
+  objDer = dirDer * pwm;
+}
+
+int acercar(int actual, int objetivo) {
+
+  // Impulso inicial para vencer la friccion
+  if (actual == 0 && objetivo != 0) {
+
+    int arranque = min(abs(objetivo), (int)PWM_MIN);
+
+    return (objetivo > 0) ? arranque : -arranque;
+  }
+
+  if (actual < objetivo)
+    return min(actual + pasoRampa, objetivo);
+
+  if (actual > objetivo)
+    return max(actual - pasoRampa, objetivo);
+
+  return actual;
+}
+
+void actualizarRampa() {
+
+  if (millis() - ultimaRampa < INTERVALO_RAMPA_MS)
+    return;
+
+  ultimaRampa = millis();
+
+  int nuevoIzq = acercar(actIzq, objIzq);
+  int nuevoDer = acercar(actDer, objDer);
+
+  if (nuevoIzq != actIzq || nuevoDer != actDer) {
+
+    actIzq = nuevoIzq;
+    actDer = nuevoDer;
+
+    aplicarMotores(actIzq, actDer);
+  }
+}
+
+// =====================================
+// MOVIMIENTOS
+// =====================================
+void mover(int izq, int der) {
+
+  dirIzq = izq;
+  dirDer = der;
+
+  actualizarObjetivo();
+
+  Serial.print("[VELOCIDAD=");
+  Serial.print(velocidad);
+  Serial.print(" PWM OBJETIVO=");
+  Serial.print(abs(objIzq));
+  Serial.println("]");
+}
+
+// Movimiento con velocidad propia (usado por el modo automatico, sin mensajes)
+void moverVel(int izq, int der, int vel) {
+
+  dirIzq = izq;
+  dirDer = der;
+
+  int pwm = escalar(vel);
+
+  objIzq = izq * pwm;
+  objDer = der * pwm;
+}
+
+void avanzar() {
+  mover(1, 1);
+}
+
+void retroceder() {
+  mover(-1, -1);
+}
+
+void izquierda() {
+  mover(-1, 1);
+}
+
+void derecha() {
+  mover(1, -1);
+}
+
+// =====================================
+// DETENER MOTORES
+// =====================================
+void detener() {
+
+  dirIzq = dirDer = 0;
+
+  objIzq = objDer = 0;
+
+  actIzq = actDer = 0;
+
+  aplicarMotores(0, 0);
+}
+
+// =====================================
+// CAMBIAR VELOCIDAD
+// =====================================
+void cambiarVelocidad(int nueva) {
+
+  velocidad = constrain(nueva, 0, 255);
+
+  // En modo automatico la maquina de estados recalcula el objetivo sola
+  if (modo == MODO_MANUAL) actualizarObjetivo();
+
+  Serial.print("VELOCIDAD: ");
+  Serial.print(velocidad);
+
+  Serial.print(" (PWM REAL: ");
+  Serial.print(escalar(velocidad));
+  Serial.println(")");
+}
+
+// =====================================
+// AVISOS A LA APP (texto terminado en salto de linea)
+// =====================================
+void notificar(const char* texto) {
+
+  if (SerialBT.hasClient()) {
+    SerialBT.print(texto);
+    SerialBT.write('\n');
+  }
+}
+
+// =====================================
+// SENSORES
+// =====================================
+bool bordeIzq() { return digitalRead(IR_IZQ) == IR_NIVEL_BORDE; }
+bool bordeDer() { return digitalRead(IR_DER) == IR_NIVEL_BORDE; }
+
+void leerToF() {
+
+  if (!tofOk) return;
+
+  if (millis() - ultimaToF < INTERVALO_TOF_MS) return;
+  ultimaToF = millis();
+
+  // Solo leer si hay una medida nueva (no bloquea el bucle)
+  if ((tof.readReg(VL53L0X::RESULT_INTERRUPT_STATUS) & 0x07) == 0) return;
+
+  uint16_t d = tof.readRangeContinuousMillimeters();
+
+  if (tof.timeoutOccurred() || d >= 8000) distanciaMm = 9999;
+  else distanciaMm = d;
+
+  // Filtro: el rival debe verse en 2 lecturas seguidas
+  if (distanciaMm <= DIST_ATAQUE_MM) lecturasRival = min(lecturasRival + 1, 5);
+  else lecturasRival = 0;
+
+  rivalVisto = (lecturasRival >= 2);
+}
+
+// =====================================
+// MAQUINA DE ESTADOS DE COMBATE
+// =====================================
+void entrarEstado(Estado e) {
+
+  estado = e;
+  tEstado = millis();
+  faseEvasion = 0;
+
+  if (e == ST_DETENIDO) detener();
+
+  Serial.print("ESTADO: ");
+  Serial.println(NOMBRE_ESTADO[e]);
+
+  notificar(NOMBRE_ESTADO[e]);
+}
+
+void iniciarEvasion(bool izq, bool der) {
+
+  if (izq && der) {          // borde en los dos: media vuelta
+    sentidoGiro = 1;
+    giroEvasionMs = T_GIRO_180_MS;
+  }
+  else if (izq) {            // borde a la izquierda: girar a la derecha
+    sentidoGiro = 1;
+    giroEvasionMs = T_GIRO_MS;
+  }
+  else {                     // borde a la derecha: girar a la izquierda
+    sentidoGiro = -1;
+    giroEvasionMs = T_GIRO_MS;
+  }
+
+  entrarEstado(ST_EVADIR);
+}
+
+void tickEvadir(bool bi, bool bd) {
+
+  unsigned long t = millis() - tEstado;
+
+  if (faseEvasion == 0) {
+
+    moverVel(-1, -1, VEL_EVASION);
+
+    if (t >= T_RETRO_MS) {
+      faseEvasion = 1;
+      tEstado = millis();
+    }
+  }
+  else {
+
+    // Si aun se ve el borde, repetir la maniobra
+    if (bi || bd) {
+      iniciarEvasion(bi, bd);
+      return;
+    }
+
+    moverVel(sentidoGiro, -sentidoGiro, VEL_EVASION);
+
+    if (t >= (unsigned long)giroEvasionMs) entrarEstado(ST_BUSCAR);
+  }
+}
+
+// Estrategias de busqueda:
+//   1 = AGRESIVA : gira sobre su eje buscando al rival
+//   2 = BARRIDO  : avanza 0.7 s y gira 0.3 s alternando el lado
+//   3 = DEFENSIVA: casi quieta, pequeños giros lentos y espera al rival
+void buscar() {
+
+  unsigned long t = millis() - tEstado;
+
+  int vb = constrain(velocidad * VEL_BUSQUEDA_PCT / 100, 30, 255);
+
+  switch (estrategia) {
+
+    case 2: {
+      unsigned long ciclo = t / 1000;
+      unsigned long f = t % 1000;
+
+      if (f < 700) {
+        moverVel(1, 1, vb);
+      } else {
+        int s = (ciclo % 2 == 0) ? 1 : -1;
+        moverVel(s, -s, vb);
+      }
+      break;
+    }
+
+    case 3:
+      if (t % 1200 < 250) moverVel(1, -1, vb);
+      else moverVel(0, 0, 0);
+      break;
+
+    default:
+      moverVel(1, -1, vb);
+      break;
+  }
+}
+
+void combate() {
+
+  bool bi = bordeIzq();
+  bool bd = bordeDer();
+
+  switch (estado) {
+
+    case ST_DETENIDO:
+      break;
+
+    case ST_INICIO:
+      if (millis() - tEstado >= T_INICIO_MS) entrarEstado(ST_BUSCAR);
+      break;
+
+    case ST_BUSCAR:
+      if (bi || bd) { iniciarEvasion(bi, bd); break; }   // el borde manda siempre
+      if (rivalVisto) { entrarEstado(ST_ATACAR); break; }
+      buscar();
+      break;
+
+    case ST_ATACAR:
+      if (bi || bd) { iniciarEvasion(bi, bd); break; }
+      if (!rivalVisto) { entrarEstado(ST_BUSCAR); break; }
+      moverVel(1, 1, velocidad);
+      break;
+
+    case ST_EVADIR:
+      tickEvadir(bi, bd);
+      break;
+  }
+}
+
+// =====================================
+// MODOS Y ORDENES
+// =====================================
+void cambiarModo(Modo m) {
+
+  modo = m;
+  estado = ST_DETENIDO;
+  detener();
+
+  pasoRampa = (m == MODO_AUTO) ? PASO_RAMPA_AUTO : PASO_RAMPA;
+
+  Serial.print("MODO: ");
+  Serial.println(m == MODO_AUTO ? "AUTOMATICO" : "MANUAL");
+
+  notificar(m == MODO_AUTO ? "AUTO LISTO" : "MANUAL");
+}
+
+void iniciarCombate() {
+
+  if (modo != MODO_AUTO) {
+    Serial.println("INICIAR: primero pasa a modo AUTOMATICO");
+    notificar("PASE A AUTO");
+    return;
+  }
+
+  if (!tofOk) {
+    Serial.println("INICIAR: ToF no disponible");
+    notificar("ERROR TOF");
+    return;
+  }
+
+  if (estado != ST_DETENIDO) return;
+
+  entrarEstado(ST_INICIO);
+}
+
+void paradaEmergencia() {
+
+  detener();
+
+  if (modo == MODO_AUTO) entrarEstado(ST_DETENIDO);
+  else notificar("DETENIDO");
+
+  Serial.println("MOTORES DETENIDOS");
+}
+
+// =====================================
+// BLUETOOTH - RECEPCION DE BYTES
+//
+// 1 = AVANZAR      (solo modo manual)
+// 2 = RETROCEDER   (solo modo manual)
+// 3 = IZQUIERDA    (solo modo manual)
+// 4 = DERECHA      (solo modo manual)
+// 5 = STOP / PARADA DE EMERGENCIA (siempre funciona)
+// 6 = MODO MANUAL
+// 7 = MODO AUTOMATICO (queda en espera)
+// 8 = INICIAR COMBATE (cuenta atras de 5 s)
+// 10-100  = SLIDER DE VELOCIDAD
+// 101-103 = ESTRATEGIA 1, 2, 3
+// =====================================
+void procesarByte(int b) {
+
+  switch (b) {
+
+    case 1:
+      if (modo == MODO_MANUAL) { avanzar(); Serial.println("AVANZANDO"); }
+      break;
+
+    case 2:
+      if (modo == MODO_MANUAL) { retroceder(); Serial.println("RETROCEDIENDO"); }
+      break;
+
+    case 3:
+      if (modo == MODO_MANUAL) { izquierda(); Serial.println("GIRANDO IZQUIERDA"); }
+      break;
+
+    case 4:
+      if (modo == MODO_MANUAL) { derecha(); Serial.println("GIRANDO DERECHA"); }
+      break;
+
+    case 5:
+      paradaEmergencia();
+      break;
+
+    case 6:
+      cambiarModo(MODO_MANUAL);
+      break;
+
+    case 7:
+      cambiarModo(MODO_AUTO);
+      break;
+
+    case 8:
+      iniciarCombate();
+      break;
+
+    case 101:
+    case 102:
+    case 103:
+      estrategia = b - 100;
+      Serial.print("ESTRATEGIA: ");
+      Serial.println(estrategia);
+      {
+        char txt[20];
+        snprintf(txt, sizeof(txt), "ESTRATEGIA %d", estrategia);
+        notificar(txt);
+      }
+      break;
+
+    default:
+
+      if (b >= 10 && b <= 100) {
+
+        cambiarVelocidad(map(b, 0, 100, 0, 255));
+      }
+
+      break;
+  }
+}
+
+// =====================================
+// COMANDOS USB PARA PRUEBAS
+// =====================================
+void procesarComando(String comando) {
+
+  comando.trim();
+  comando.toUpperCase();
+
+  if (comando.length() == 0) return;
+
+  if (comando == "F") {
+    procesarByte(1);
+  }
+
+  else if (comando == "B") {
+    procesarByte(2);
+  }
+
+  else if (comando == "L") {
+    procesarByte(3);
+  }
+
+  else if (comando == "R") {
+    procesarByte(4);
+  }
+
+  else if (comando == "S") {
+    procesarByte(5);
+  }
+
+  else if (comando == "M") {
+    procesarByte(6);
+  }
+
+  else if (comando == "A") {
+    procesarByte(7);
+  }
+
+  else if (comando == "G") {
+    procesarByte(8);
+  }
+
+  else if (comando.startsWith("E")) {
+    int e = comando.substring(1).toInt();
+    if (e >= 1 && e <= 3) procesarByte(100 + e);
+    else Serial.println("USO: E1, E2 o E3");
+  }
+
+  else if (comando == "D") {
+    Serial.print("DIST(mm)=");
+    Serial.print(distanciaMm);
+    Serial.print("  RIVAL=");
+    Serial.print(rivalVisto);
+    Serial.print("  IR_IZQ(raw)=");
+    Serial.print(digitalRead(IR_IZQ));
+    Serial.print("  IR_DER(raw)=");
+    Serial.print(digitalRead(IR_DER));
+    Serial.print("  BORDE_IZQ=");
+    Serial.print(bordeIzq());
+    Serial.print("  BORDE_DER=");
+    Serial.print(bordeDer());
+    Serial.print("  ESTADO=");
+    Serial.println(NOMBRE_ESTADO[estado]);
+  }
+
+  else if (comando == "+") {
+    cambiarVelocidad(velocidad + 10);
+  }
+
+  else if (comando == "-") {
+    cambiarVelocidad(velocidad - 10);
+  }
+
+  else if (comando.startsWith("V")) {
+    cambiarVelocidad(comando.substring(1).toInt());
+  }
+
+  else if (comando == "?") {
+
+    Serial.println("COMANDOS USB:");
+    Serial.println("F = AVANZAR     B = RETROCEDER");
+    Serial.println("L = IZQUIERDA   R = DERECHA");
+    Serial.println("S = STOP / EMERGENCIA");
+    Serial.println("M = MODO MANUAL");
+    Serial.println("A = MODO AUTOMATICO");
+    Serial.println("G = INICIAR COMBATE");
+    Serial.println("E1/E2/E3 = ESTRATEGIA");
+    Serial.println("D = VER SENSORES");
+    Serial.println("V0-V255 = VELOCIDAD");
+    Serial.println("+ / - = AJUSTAR VELOCIDAD");
+  }
+
+  else {
+    Serial.println("COMANDO NO RECONOCIDO");
+  }
+}
+
+// =====================================
+// CONFIGURACION INICIAL
+// =====================================
+void setup() {
+
+  Serial.begin(115200);
+  Serial.setTimeout(20);
+
+  int pines[] = {
+    U1_AIN1, U1_AIN2,
+    U1_BIN1, U1_BIN2,
+    U2_AIN1, U2_AIN2,
+    U2_BIN1, U2_BIN2,
+    U1_STBY, U2_STBY
+  };
+
+  for (int i = 0; i < 10; i++) {
+
+    pinMode(pines[i], OUTPUT);
+    digitalWrite(pines[i], LOW);
+  }
+
+  // Sensores de borde
+  pinMode(IR_IZQ, INPUT);
+  pinMode(IR_DER, INPUT);
+
+  // PWM ESP32 Arduino Core 3.x
+  ledcAttach(U1_PWMA, PWM_FREQ, PWM_RES);
+  ledcAttach(U1_PWMB, PWM_FREQ, PWM_RES);
+
+  ledcAttach(U2_PWMA, PWM_FREQ, PWM_RES);
+  ledcAttach(U2_PWMB, PWM_FREQ, PWM_RES);
+
+  digitalWrite(U1_STBY, HIGH);
+  digitalWrite(U2_STBY, HIGH);
+
+  detener();
+
+  // Sensor ToF VL53L0X
+  Wire.begin(TOF_SDA, TOF_SCL);
+  Wire.setClock(400000);
+  tof.setTimeout(100);
+
+  if (tof.init()) {
+    tof.setMeasurementTimingBudget(20000);   // 20 ms por medida (rapido)
+    tof.startContinuous();
+    tofOk = true;
+    Serial.println("VL53L0X OK");
+  } else {
+    Serial.println("ERROR: VL53L0X NO DETECTADO (revisa SDA/SCL/alimentacion)");
+  }
+
+  // Bluetooth Classic
+  SerialBT.begin(NOMBRE_BT);
+
+  Serial.println("==============================");
+  Serial.println(" ROBOT SUMO ESP32 - 4 RUEDAS");
+  Serial.println(" CONTROL BLUETOOTH");
+  Serial.print(" Bluetooth: ");
+  Serial.println(NOMBRE_BT);
+  Serial.println("==============================");
+
+  Serial.println("COMANDOS: 1 2 3 4 5 | 6=MANUAL 7=AUTO 8=INICIAR | 101-103=ESTRATEGIA");
+  Serial.println("SLIDER: 10-100   (USB: ? para ayuda)");
+}
+
+// =====================================
+// BUCLE PRINCIPAL
+// =====================================
+void loop() {
+
+  // Recibir bytes desde App Inventor
+  while (SerialBT.available()) {
+
+    int b = SerialBT.read();
+
+    procesarByte(b);
+  }
+
+  // Comandos desde monitor serial USB
+  if (Serial.available()) {
+
+    String comando = Serial.readStringUntil('\n');
+
+    procesarComando(comando);
+  }
+
+  // Sensor de distancia + maquina de estados del combate
+  leerToF();
+
+  if (modo == MODO_AUTO) combate();
+
+  // Seguridad: desconexion Bluetooth
+  static bool eraConectado = false;
+
+  bool conectado = SerialBT.hasClient();
+
+  if (eraConectado && !conectado) {
+
+    if (modo == MODO_MANUAL) {
+      detener();
+      Serial.println("BLUETOOTH DESCONECTADO: MOTORES DETENIDOS");
+    }
+    else if (DETENER_SI_BT_CAE_EN_AUTO) {
+      entrarEstado(ST_DETENIDO);
+      Serial.println("BLUETOOTH DESCONECTADO: COMBATE DETENIDO");
+    }
+  }
+
+  eraConectado = conectado;
+
+  // Actualizar rampa de aceleracion
+  actualizarRampa();
+}
