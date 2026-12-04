@@ -49,11 +49,10 @@ BluetoothSerial SerialBT;
 // SENSORES SUMO
 // =====================================
 // Sensores IR de borde (GPIO34 y 35 son solo entrada)
-#define IR_IZQ 34
-#define IR_DER 35
+#define IR_IZQ 2
+#define IR_DER 15
 
 // Nivel que entrega el modulo IR cuando ve el BORDE BLANCO.
-// La mayoria de modulos TCRT5000 dan LOW sobre superficie clara.
 // Si tu robot reacciona al reves, cambia a HIGH (usa el comando USB "D" para comprobarlo).
 #define IR_NIVEL_BORDE LOW
 
