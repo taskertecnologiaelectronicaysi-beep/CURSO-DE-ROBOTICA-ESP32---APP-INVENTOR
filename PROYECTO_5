@@ -1,14 +1,3 @@
-// =====================================================================
-//  ROBOT SUMO ESP32 - 4 RUEDAS (2 x TB6612FNG)
-//  Base: control manual por Bluetooth Classic (App Inventor)
-//  Añadido: modo AUTOMATICO de combate sumo
-//    - 2 sensores IR de borde (suelo negro / borde blanco)
-//    - sensor laser ToF VL53L0X frontal (detecta al rival)
-//    - maquina de estados: DETENIDO, INICIO, BUSCAR, ATACAR, EVADIR_BORDE
-//
-//  Libreria necesaria (Gestor de librerias): "VL53L0X" de Pololu
-// =====================================================================
-
 #include <Arduino.h>
 #include <Wire.h>
 #include <VL53L0X.h>
@@ -48,7 +37,8 @@ BluetoothSerial SerialBT;
 // =====================================
 // SENSORES SUMO
 // =====================================
-// Sensores IR de borde (GPIO34 y 35 son solo entrada)
+// Sensores IR de borde.
+
 #define IR_IZQ 2
 #define IR_DER 15
 
@@ -68,20 +58,47 @@ BluetoothSerial SerialBT;
 #define PWM_MIN 60
 
 #define PASO_RAMPA 10            // rampa suave (modo manual)
-#define PASO_RAMPA_AUTO 50       // rampa rapida (modo combate)
+#define PASO_RAMPA_AUTO 80       // rampa rapida (modo combate: 0 a 255 en ~30 ms)
 #define INTERVALO_RAMPA_MS 10
 
 // =====================================
-// AJUSTES DE COMBATE (modifica aqui para afinar)
+// CODIGOS DE LA APP
+// =====================================
+#define CMD_MANUAL 6
+#define CMD_AUTO 7
+#define CMD_INICIAR 8
+#define CMD_ESTRATEGIA_BASE 100  // 101, 102, 103
+
+// =====================================
+// AJUSTES DE COMBATE MODIFICAR PARA CALIBRAR
 // =====================================
 #define T_INICIO_MS 5000         // cuenta atras reglamentaria antes de moverse
-#define DIST_ATAQUE_MM 450       // rival detectado si esta a menos de esta distancia
+#define DIST_ATAQUE_MM 100      // rival detectado si esta a menos de esta distancia INICIALMENTE 450 o 45cm
 #define INTERVALO_TOF_MS 25      // cada cuanto se consulta el ToF
+#define T_MEMORIA_RIVAL_MS 150   // sigue atacando este tiempo si el ToF pierde al rival un instante
+#define T_TOF_WATCHDOG_MS 300    // si el ToF no entrega medidas nuevas en este tiempo, se considera sin rival
+
 #define VEL_BUSQUEDA_PCT 60      // velocidad de busqueda (% de la velocidad del slider)
+#define EMPUJE_MAXIMO true       // true = al estar muy cerca del rival empuja a maxima potencia
+#define DIST_EMPUJE_MM 200
+#define VEL_EMPUJE 255
+
 #define VEL_EVASION 255          // velocidad al huir del borde (0-255)
-#define T_RETRO_MS 220           // retroceso al ver el borde
+#define T_RETRO_MS 100           // retroceso al ver el borde INICIALMENTE 220
 #define T_GIRO_MS 280            // giro para alejarse del borde (un sensor)
 #define T_GIRO_180_MS 520        // giro cuando ven borde los dos sensores
+
+// Estrategia 1 AGRESIVA: embestida inicial
+#define T_CARGA_INICIAL_MS 600   // avanza recto al empezar (si no ve borde ni rival)
+
+// Estrategia 2 BARRIDO
+#define T_BARRIDO_AVANCE_MS 700  // avanza este tiempo de cada 1000 ms y gira el resto
+
+// Estrategia 3 DEFENSIVA
+#define T_DEF_PERIODO_MS 1200    // cada periodo: un pequeño giro y espera
+#define T_DEF_PULSO_MS 250
+#define T_DEF_SONDEO_PERIODO_MS 8000   // cada 8 s da un avance corto para no quedarse eternamente quieto
+#define T_DEF_SONDEO_MS 400
 
 // true  = si se cae Bluetooth en modo automatico, el robot se detiene (recomendado para pruebas)
 // false = sigue peleando aunque se pierda la conexion (para competencia)
@@ -112,16 +129,21 @@ enum Modo { MODO_MANUAL, MODO_AUTO };
 enum Estado { ST_DETENIDO, ST_INICIO, ST_BUSCAR, ST_ATACAR, ST_EVADIR };
 
 const char* NOMBRE_ESTADO[] = { "DETENIDO", "INICIO", "BUSCAR", "ATACAR", "EVADIR_BORDE" };
+const char* NOMBRE_ESTRATEGIA[] = { "", "AGRESIVA", "BARRIDO", "DEFENSIVA" };
 
 Modo modo = MODO_MANUAL;
 Estado estado = ST_DETENIDO;
 
 int estrategia = 1;              // 1 = Agresiva, 2 = Barrido, 3 = Defensiva
 unsigned long tEstado = 0;       // instante en que se entro al estado actual
+unsigned long tInicioCombate = 0;
+bool cargaInicialPendiente = false;
+int segInicioPrev = -1;
 
 int faseEvasion = 0;             // 0 = retroceder, 1 = girar
 int giroEvasionMs = T_GIRO_MS;
 int sentidoGiro = 1;             // +1 = derecha, -1 = izquierda
+int sentidoBusqueda = 1;         // lado hacia el que gira al buscar (se actualiza al evadir el borde)
 
 VL53L0X tof;
 bool tofOk = false;
@@ -129,6 +151,8 @@ int distanciaMm = 9999;
 bool rivalVisto = false;
 int lecturasRival = 0;
 unsigned long ultimaToF = 0;
+unsigned long ultimoRivalMs = 0;
+unsigned long ultimaMedidaMs = 0;
 
 // =====================================
 // ESCALA DE VELOCIDAD
@@ -302,21 +326,37 @@ void cambiarVelocidad(int nueva) {
 }
 
 // =====================================
-// AVISOS A LA APP (texto terminado en salto de linea)
+// AVISOS A LA APP (una sola linea por mensaje, enviada de una vez)
 // =====================================
 void notificar(const char* texto) {
 
-  if (SerialBT.hasClient()) {
-    SerialBT.print(texto);
-    SerialBT.write('\n');
-  }
+  if (!SerialBT.hasClient()) return;
+
+  char buf[40];
+  int n = snprintf(buf, sizeof(buf), "%s\n", texto);
+
+  if (n > 0) SerialBT.write((const uint8_t*)buf, n);
 }
 
 // =====================================
 // SENSORES
 // =====================================
-bool bordeIzq() { return digitalRead(IR_IZQ) == IR_NIVEL_BORDE; }
-bool bordeDer() { return digitalRead(IR_DER) == IR_NIVEL_BORDE; }
+// Lee el sensor 3 veces seguidas (~80 us) y exige que las 3 digan "borde".
+// Asi el ruido electrico de los motores no provoca falsas alarmas.
+bool leerBorde(int pin) {
+
+  for (int i = 0; i < 3; i++) {
+
+    if (digitalRead(pin) != IR_NIVEL_BORDE) return false;
+
+    if (i < 2) delayMicroseconds(40);
+  }
+
+  return true;
+}
+
+bool bordeIzq() { return leerBorde(IR_IZQ); }
+bool bordeDer() { return leerBorde(IR_DER); }
 
 void leerToF() {
 
@@ -326,7 +366,19 @@ void leerToF() {
   ultimaToF = millis();
 
   // Solo leer si hay una medida nueva (no bloquea el bucle)
-  if ((tof.readReg(VL53L0X::RESULT_INTERRUPT_STATUS) & 0x07) == 0) return;
+  if ((tof.readReg(VL53L0X::RESULT_INTERRUPT_STATUS) & 0x07) == 0) {
+
+    // Vigilante: si el sensor deja de responder (cable suelto, fallo I2C), no dejar
+    // la ultima distancia congelada: se asume que NO hay rival.
+    if (millis() - ultimaMedidaMs > T_TOF_WATCHDOG_MS) {
+      distanciaMm = 9999;
+      lecturasRival = 0;
+      rivalVisto = false;
+    }
+    return;
+  }
+
+  ultimaMedidaMs = millis();
 
   uint16_t d = tof.readRangeContinuousMillimeters();
 
@@ -338,6 +390,8 @@ void leerToF() {
   else lecturasRival = 0;
 
   rivalVisto = (lecturasRival >= 2);
+
+  if (rivalVisto) ultimoRivalMs = millis();
 }
 
 // =====================================
@@ -350,6 +404,8 @@ void entrarEstado(Estado e) {
   faseEvasion = 0;
 
   if (e == ST_DETENIDO) detener();
+  if (e == ST_INICIO) segInicioPrev = -1;
+  if (e == ST_ATACAR) ultimoRivalMs = millis();
 
   Serial.print("ESTADO: ");
   Serial.println(NOMBRE_ESTADO[e]);
@@ -358,6 +414,8 @@ void entrarEstado(Estado e) {
 }
 
 void iniciarEvasion(bool izq, bool der) {
+
+  cargaInicialPendiente = false;   // si ve el borde, se cancela la embestida inicial
 
   if (izq && der) {          // borde en los dos: media vuelta
     sentidoGiro = 1;
@@ -371,6 +429,8 @@ void iniciarEvasion(bool izq, bool der) {
     sentidoGiro = -1;
     giroEvasionMs = T_GIRO_MS;
   }
+
+  sentidoBusqueda = sentidoGiro;   // despues sigue buscando hacia el interior de la arena
 
   entrarEstado(ST_EVADIR);
 }
@@ -402,15 +462,31 @@ void tickEvadir(bool bi, bool bd) {
   }
 }
 
-// Estrategias de busqueda:
-//   1 = AGRESIVA : gira sobre su eje buscando al rival
-//   2 = BARRIDO  : avanza 0.7 s y gira 0.3 s alternando el lado
-//   3 = DEFENSIVA: casi quieta, pequeños giros lentos y espera al rival
+// ---------------------------------------------------------------------
+// ESTRATEGIAS DE BUSQUEDA (se ejecutan solo mientras no se ve al rival)
+//   1 AGRESIVA : embiste recto al empezar y luego gira sobre su eje buscando
+//   2 BARRIDO  : avanza 0.7 s y gira 0.3 s alternando el lado (cubre la arena)
+//   3 DEFENSIVA: casi quieta, pequeños giros y espera al rival; sondeo cada 8 s
+// En las tres, al ver al rival pasa a ATACAR y el borde siempre tiene prioridad.
+// ---------------------------------------------------------------------
 void buscar() {
 
   unsigned long t = millis() - tEstado;
 
   int vb = constrain(velocidad * VEL_BUSQUEDA_PCT / 100, 30, 255);
+
+  // Embestida inicial de la estrategia AGRESIVA
+  if (cargaInicialPendiente) {
+
+    if (millis() - tInicioCombate < T_CARGA_INICIAL_MS) {
+      moverVel(1, 1, velocidad);
+      return;
+    }
+
+    cargaInicialPendiente = false;
+    tEstado = millis();
+    t = 0;
+  }
 
   switch (estrategia) {
 
@@ -418,7 +494,7 @@ void buscar() {
       unsigned long ciclo = t / 1000;
       unsigned long f = t % 1000;
 
-      if (f < 700) {
+      if (f < T_BARRIDO_AVANCE_MS) {
         moverVel(1, 1, vb);
       } else {
         int s = (ciclo % 2 == 0) ? 1 : -1;
@@ -427,15 +503,32 @@ void buscar() {
       break;
     }
 
-    case 3:
-      if (t % 1200 < 250) moverVel(1, -1, vb);
-      else moverVel(0, 0, 0);
+    case 3: {
+      unsigned long p = t % T_DEF_SONDEO_PERIODO_MS;
+
+      if (p >= (unsigned long)(T_DEF_SONDEO_PERIODO_MS - T_DEF_SONDEO_MS)) {
+        moverVel(1, 1, vb);                                   // sondeo corto hacia adelante
+      }
+      else if (t % T_DEF_PERIODO_MS < T_DEF_PULSO_MS) {
+        moverVel(sentidoBusqueda, -sentidoBusqueda, vb);      // pequeño giro lento
+      }
+      else {
+        moverVel(0, 0, 0);                                    // espera
+      }
       break;
+    }
 
     default:
-      moverVel(1, -1, vb);
+      moverVel(sentidoBusqueda, -sentidoBusqueda, vb);
       break;
   }
+}
+
+int velocidadAtaque() {
+
+  if (EMPUJE_MAXIMO && rivalVisto && distanciaMm <= DIST_EMPUJE_MM) return VEL_EMPUJE;
+
+  return velocidad;
 }
 
 void combate() {
@@ -448,9 +541,27 @@ void combate() {
     case ST_DETENIDO:
       break;
 
-    case ST_INICIO:
-      if (millis() - tEstado >= T_INICIO_MS) entrarEstado(ST_BUSCAR);
+    case ST_INICIO: {
+      unsigned long el = millis() - tEstado;
+
+      if (el >= T_INICIO_MS) {
+        cargaInicialPendiente = (estrategia == 1);
+        tInicioCombate = millis();
+        entrarEstado(ST_BUSCAR);
+        break;
+      }
+
+      // Cuenta atras visible en la app
+      int seg = (int)((T_INICIO_MS - el + 999) / 1000);
+
+      if (seg != segInicioPrev) {
+        segInicioPrev = seg;
+        char txt[20];
+        snprintf(txt, sizeof(txt), "INICIO %d", seg);
+        notificar(txt);
+      }
       break;
+    }
 
     case ST_BUSCAR:
       if (bi || bd) { iniciarEvasion(bi, bd); break; }   // el borde manda siempre
@@ -460,8 +571,14 @@ void combate() {
 
     case ST_ATACAR:
       if (bi || bd) { iniciarEvasion(bi, bd); break; }
-      if (!rivalVisto) { entrarEstado(ST_BUSCAR); break; }
-      moverVel(1, 1, velocidad);
+
+      // Pequeña memoria: no abandona el ataque por una lectura perdida
+      if (!rivalVisto && (millis() - ultimoRivalMs) > T_MEMORIA_RIVAL_MS) {
+        entrarEstado(ST_BUSCAR);
+        break;
+      }
+
+      moverVel(1, 1, velocidadAtaque());
       break;
 
     case ST_EVADIR:
@@ -485,6 +602,18 @@ void cambiarModo(Modo m) {
   Serial.println(m == MODO_AUTO ? "AUTOMATICO" : "MANUAL");
 
   notificar(m == MODO_AUTO ? "AUTO LISTO" : "MANUAL");
+}
+
+void fijarEstrategia(int e) {
+
+  estrategia = constrain(e, 1, 3);
+
+  Serial.print("ESTRATEGIA: ");
+  Serial.println(NOMBRE_ESTRATEGIA[estrategia]);
+
+  char txt[30];
+  snprintf(txt, sizeof(txt), "ESTRATEGIA: %s", NOMBRE_ESTRATEGIA[estrategia]);
+  notificar(txt);
 }
 
 void iniciarCombate() {
@@ -518,17 +647,6 @@ void paradaEmergencia() {
 
 // =====================================
 // BLUETOOTH - RECEPCION DE BYTES
-//
-// 1 = AVANZAR      (solo modo manual)
-// 2 = RETROCEDER   (solo modo manual)
-// 3 = IZQUIERDA    (solo modo manual)
-// 4 = DERECHA      (solo modo manual)
-// 5 = STOP / PARADA DE EMERGENCIA (siempre funciona)
-// 6 = MODO MANUAL
-// 7 = MODO AUTOMATICO (queda en espera)
-// 8 = INICIAR COMBATE (cuenta atras de 5 s)
-// 10-100  = SLIDER DE VELOCIDAD
-// 101-103 = ESTRATEGIA 1, 2, 3
 // =====================================
 void procesarByte(int b) {
 
@@ -554,29 +672,22 @@ void procesarByte(int b) {
       paradaEmergencia();
       break;
 
-    case 6:
+    case CMD_MANUAL:
       cambiarModo(MODO_MANUAL);
       break;
 
-    case 7:
+    case CMD_AUTO:
       cambiarModo(MODO_AUTO);
       break;
 
-    case 8:
+    case CMD_INICIAR:
       iniciarCombate();
       break;
 
-    case 101:
-    case 102:
-    case 103:
-      estrategia = b - 100;
-      Serial.print("ESTRATEGIA: ");
-      Serial.println(estrategia);
-      {
-        char txt[20];
-        snprintf(txt, sizeof(txt), "ESTRATEGIA %d", estrategia);
-        notificar(txt);
-      }
+    case CMD_ESTRATEGIA_BASE + 1:
+    case CMD_ESTRATEGIA_BASE + 2:
+    case CMD_ESTRATEGIA_BASE + 3:
+      fijarEstrategia(b - CMD_ESTRATEGIA_BASE);
       break;
 
     default:
@@ -621,20 +732,20 @@ void procesarComando(String comando) {
   }
 
   else if (comando == "M") {
-    procesarByte(6);
+    procesarByte(CMD_MANUAL);
   }
 
   else if (comando == "A") {
-    procesarByte(7);
+    procesarByte(CMD_AUTO);
   }
 
   else if (comando == "G") {
-    procesarByte(8);
+    procesarByte(CMD_INICIAR);
   }
 
   else if (comando.startsWith("E")) {
     int e = comando.substring(1).toInt();
-    if (e >= 1 && e <= 3) procesarByte(100 + e);
+    if (e >= 1 && e <= 3) procesarByte(CMD_ESTRATEGIA_BASE + e);
     else Serial.println("USO: E1, E2 o E3");
   }
 
@@ -651,6 +762,8 @@ void procesarComando(String comando) {
     Serial.print(bordeIzq());
     Serial.print("  BORDE_DER=");
     Serial.print(bordeDer());
+    Serial.print("  ESTRATEGIA=");
+    Serial.print(NOMBRE_ESTRATEGIA[estrategia]);
     Serial.print("  ESTADO=");
     Serial.println(NOMBRE_ESTADO[estado]);
   }
@@ -676,7 +789,7 @@ void procesarComando(String comando) {
     Serial.println("M = MODO MANUAL");
     Serial.println("A = MODO AUTOMATICO");
     Serial.println("G = INICIAR COMBATE");
-    Serial.println("E1/E2/E3 = ESTRATEGIA");
+    Serial.println("E1/E2/E3 = ESTRATEGIA (agresiva/barrido/defensiva)");
     Serial.println("D = VER SENSORES");
     Serial.println("V0-V255 = VELOCIDAD");
     Serial.println("+ / - = AJUSTAR VELOCIDAD");
@@ -734,6 +847,7 @@ void setup() {
     tof.setMeasurementTimingBudget(20000);   // 20 ms por medida (rapido)
     tof.startContinuous();
     tofOk = true;
+    ultimaMedidaMs = millis();
     Serial.println("VL53L0X OK");
   } else {
     Serial.println("ERROR: VL53L0X NO DETECTADO (revisa SDA/SCL/alimentacion)");
@@ -743,13 +857,13 @@ void setup() {
   SerialBT.begin(NOMBRE_BT);
 
   Serial.println("==============================");
-  Serial.println(" ROBOT SUMO ESP32 - 4 RUEDAS");
+  Serial.println(" ROBOT SUMO ESP32 - 4 RUEDAS  v2");
   Serial.println(" CONTROL BLUETOOTH");
   Serial.print(" Bluetooth: ");
   Serial.println(NOMBRE_BT);
   Serial.println("==============================");
 
-  Serial.println("COMANDOS: 1 2 3 4 5 | 6=MANUAL 7=AUTO 8=INICIAR | 101-103=ESTRATEGIA");
+  Serial.println("COMANDOS: 1 2 3 4 5 | 201=MANUAL 202=AUTO 203=INICIAR | 211-213=ESTRATEGIA");
   Serial.println("SLIDER: 10-100   (USB: ? para ayuda)");
 }
 
