@@ -1,0 +1,651 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include "BluetoothSerial.h"
+
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BME280.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_VL53L0X.h>
+#include <TinyGPSPlus.h>
+
+#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+#error Bluetooth clasico no disponible: usa un ESP32 normal (no S2/S3/C3).
+#endif
+
+BluetoothSerial SerialBT;
+#define NOMBRE_BT "RobotCar"
+
+// =====================================
+// TB6612FNG - CONTROLADOR U1
+// =====================================
+#define U1_PWMA 32
+#define U1_AIN1 25
+#define U1_AIN2 33
+#define U1_STBY 26
+
+#define U1_PWMB 12
+#define U1_BIN1 27
+#define U1_BIN2 14
+
+// =====================================
+// TB6612FNG - CONTROLADOR U2
+// =====================================
+#define U2_PWMA 0
+#define U2_AIN1 16
+#define U2_AIN2 4
+#define U2_STBY 17
+
+#define U2_PWMB 19
+#define U2_BIN1 5
+#define U2_BIN2 18
+
+// =====================================
+// SENSORES - PINES
+// =====================================
+// I2C compartido: MPU6050 (0x68), VL53L0X (0x29), BME280 (0x76/0x77)
+#define I2C_SDA 21
+#define I2C_SCL 22
+
+// GPS NEO-6M (UART2)
+//   TX del GPS  -> GPIO34 (solo entrada, perfecto para RX)
+//   RX del GPS  -> GPIO23 (opcional, no es necesario para leer)
+#define GPS_RX_PIN 34
+#define GPS_TX_PIN 23
+#define GPS_BAUD   9600
+
+// Pines libres para futuro: 35, 36, 39, 13, 15, 2
+
+// =====================================
+// CONFIGURACION PWM
+// =====================================
+#define PWM_FREQ 20000
+#define PWM_RES 8
+#define PWM_MIN 60
+
+#define PASO_RAMPA 10
+#define INTERVALO_RAMPA_MS 10
+
+// =====================================
+// TELEMETRIA
+// =====================================
+#define INTERVALO_TELEMETRIA_MS 250
+#define UMBRAL_OBSTACULO_MM 150   // frena si hay algo a menos de 15 cm
+
+int velocidad = 180;
+
+int dirIzq = 0;
+int dirDer = 0;
+
+int objIzq = 0, objDer = 0;
+int actIzq = 0, actDer = 0;
+
+unsigned long ultimaRampa = 0;
+unsigned long ultimaTelemetria = 0;
+
+// Inversion de motores
+bool invM1A = false;
+bool invM1B = false;
+bool invM2A = false;
+bool invM2B = false;
+
+// Objetos de sensores
+Adafruit_BME280 bme;
+Adafruit_MPU6050 mpu;
+Adafruit_VL53L0X lox;
+TinyGPSPlus gps;
+
+bool okBME = false, okMPU = false, okTOF = false;
+
+// Ultimas lecturas
+float temperatura = 0, humedad = 0, presion = 0;
+int distanciaMM = -1;
+float ax = 0, ay = 0, az = 0;
+float gx = 0, gy = 0, gz = 0;
+float roll = 0, pitch = 0;
+
+// Proteccion anticolision
+bool proteccion = true;
+bool alertaObstaculo = false;
+
+// =====================================
+// ESCALA DE VELOCIDAD
+// =====================================
+int escalar(int v) {
+  v = constrain(v, 0, 255);
+
+  if (v == 0) return 0;
+
+  return map(v, 1, 255, PWM_MIN, 255);
+}
+
+// =====================================
+// CONTROL DE MOTORES
+// =====================================
+void controlarMotor(int pwm, int in1, int in2, int valor, bool invertir) {
+
+  if (invertir) valor = -valor;
+
+  valor = constrain(valor, -255, 255);
+
+  if (valor > 0) {
+    digitalWrite(in1, HIGH);
+    digitalWrite(in2, LOW);
+  }
+  else if (valor < 0) {
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, HIGH);
+  }
+  else {
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, LOW);
+  }
+
+  ledcWrite(pwm, abs(valor));
+}
+
+void aplicarMotores(int izquierda, int derecha) {
+
+  controlarMotor(U1_PWMA, U1_AIN1, U1_AIN2, izquierda, invM1A);
+  controlarMotor(U2_PWMA, U2_AIN1, U2_AIN2, izquierda, invM2A);
+
+  controlarMotor(U1_PWMB, U1_BIN1, U1_BIN2, derecha, invM1B);
+  controlarMotor(U2_PWMB, U2_BIN1, U2_BIN2, derecha, invM2B);
+}
+
+// =====================================
+// OBJETIVO Y RAMPA
+// =====================================
+void actualizarObjetivo() {
+
+  int pwm = escalar(velocidad);
+
+  objIzq = dirIzq * pwm;
+  objDer = dirDer * pwm;
+}
+
+int acercar(int actual, int objetivo) {
+
+  // Impulso inicial para vencer la friccion
+  if (actual == 0 && objetivo != 0) {
+
+    int arranque = min(abs(objetivo), (int)PWM_MIN);
+
+    return (objetivo > 0) ? arranque : -arranque;
+  }
+
+  if (actual < objetivo)
+    return min(actual + PASO_RAMPA, objetivo);
+
+  if (actual > objetivo)
+    return max(actual - PASO_RAMPA, objetivo);
+
+  return actual;
+}
+
+void actualizarRampa() {
+
+  if (millis() - ultimaRampa < INTERVALO_RAMPA_MS)
+    return;
+
+  ultimaRampa = millis();
+
+  int nuevoIzq = acercar(actIzq, objIzq);
+  int nuevoDer = acercar(actDer, objDer);
+
+  if (nuevoIzq != actIzq || nuevoDer != actDer) {
+
+    actIzq = nuevoIzq;
+    actDer = nuevoDer;
+
+    aplicarMotores(actIzq, actDer);
+  }
+}
+
+// =====================================
+// DETENER MOTORES
+// =====================================
+void detener() {
+
+  dirIzq = dirDer = 0;
+
+  objIzq = objDer = 0;
+
+  actIzq = actDer = 0;
+
+  aplicarMotores(0, 0);
+}
+
+// =====================================
+// MOVIMIENTOS
+// =====================================
+void mover(int izq, int der) {
+
+  dirIzq = izq;
+  dirDer = der;
+
+  actualizarObjetivo();
+
+  Serial.print("[VELOCIDAD=");
+  Serial.print(velocidad);
+  Serial.print(" PWM OBJETIVO=");
+  Serial.print(abs(objIzq));
+  Serial.println("]");
+}
+
+bool hayObstaculo() {
+  return (distanciaMM > 0 && distanciaMM < UMBRAL_OBSTACULO_MM);
+}
+
+void avanzar() {
+
+  // No arrancar hacia adelante si hay un obstaculo cerca
+  if (proteccion && hayObstaculo()) {
+    alertaObstaculo = true;
+    detener();
+    Serial.println("OBSTACULO: AVANCE BLOQUEADO");
+    return;
+  }
+
+  alertaObstaculo = false;
+  mover(1, 1);
+}
+
+void retroceder() {
+  alertaObstaculo = false;
+  mover(-1, -1);
+}
+
+void izquierda() {
+  alertaObstaculo = false;
+  mover(-1, 1);
+}
+
+void derecha() {
+  alertaObstaculo = false;
+  mover(1, -1);
+}
+
+// =====================================
+// CAMBIAR VELOCIDAD
+// =====================================
+void cambiarVelocidad(int nueva) {
+
+  velocidad = constrain(nueva, 0, 255);
+
+  actualizarObjetivo();
+
+  Serial.print("VELOCIDAD: ");
+  Serial.print(velocidad);
+
+  Serial.print(" (PWM REAL: ");
+  Serial.print(escalar(velocidad));
+  Serial.println(")");
+}
+
+// =====================================
+// BLUETOOTH - RECEPCION DE BYTES
+//
+// 1 = AVANZAR
+// 2 = RETROCEDER
+// 3 = IZQUIERDA
+// 4 = DERECHA
+// 5 = STOP
+// 6 = PROTECCION ANTICOLISION ON
+// 7 = PROTECCION ANTICOLISION OFF
+// 10-100 = SLIDER DE VELOCIDAD
+// =====================================
+void procesarByte(int b) {
+
+  switch (b) {
+
+    case 1:
+      avanzar();
+      Serial.println("AVANZANDO");
+      break;
+
+    case 2:
+      retroceder();
+      Serial.println("RETROCEDIENDO");
+      break;
+
+    case 3:
+      izquierda();
+      Serial.println("GIRANDO IZQUIERDA");
+      break;
+
+    case 4:
+      derecha();
+      Serial.println("GIRANDO DERECHA");
+      break;
+
+    case 5:
+      detener();
+      Serial.println("MOTORES DETENIDOS");
+      break;
+
+    case 6:
+      proteccion = true;
+      Serial.println("PROTECCION ON");
+      break;
+
+    case 7:
+      proteccion = false;
+      alertaObstaculo = false;
+      Serial.println("PROTECCION OFF");
+      break;
+
+    default:
+
+      if (b >= 10 && b <= 100) {
+
+        cambiarVelocidad(map(b, 0, 100, 0, 255));
+      }
+
+      break;
+  }
+}
+
+// =====================================
+// COMANDOS USB PARA PRUEBAS
+// =====================================
+void imprimirTelemetriaUSB() {
+  Serial.println("---- SENSORES ----");
+  Serial.printf("BME280  : %.1f C  %.1f %%  %.1f hPa  %s\n",
+                temperatura, humedad, presion, okBME ? "OK" : "NO DETECTADO");
+  Serial.printf("VL53L0X : %d mm  %s\n", distanciaMM, okTOF ? "OK" : "NO DETECTADO");
+  Serial.printf("MPU6050 : roll %.1f pitch %.1f  %s\n", roll, pitch, okMPU ? "OK" : "NO DETECTADO");
+  Serial.printf("GPS     : fix=%d sats=%d lat=%.6f lon=%.6f alt=%.1f\n",
+                gps.location.isValid(), gps.satellites.value(),
+                gps.location.lat(), gps.location.lng(), gps.altitude.meters());
+  Serial.printf("GPS chars procesados: %lu\n", gps.charsProcessed());
+}
+
+void procesarComando(String comando) {
+
+  comando.trim();
+  comando.toUpperCase();
+
+  if (comando.length() == 0) return;
+
+  if (comando == "F") {
+    avanzar();
+    Serial.println("AVANZANDO");
+  }
+
+  else if (comando == "B") {
+    retroceder();
+    Serial.println("RETROCEDIENDO");
+  }
+
+  else if (comando == "L") {
+    izquierda();
+    Serial.println("GIRANDO IZQUIERDA");
+  }
+
+  else if (comando == "R") {
+    derecha();
+    Serial.println("GIRANDO DERECHA");
+  }
+
+  else if (comando == "S") {
+    detener();
+    Serial.println("MOTORES DETENIDOS");
+  }
+
+  else if (comando == "+") {
+    cambiarVelocidad(velocidad + 10);
+  }
+
+  else if (comando == "-") {
+    cambiarVelocidad(velocidad - 10);
+  }
+
+  else if (comando == "T") {
+    imprimirTelemetriaUSB();
+  }
+
+  else if (comando.startsWith("V")) {
+    cambiarVelocidad(comando.substring(1).toInt());
+  }
+
+  else if (comando == "?") {
+
+    Serial.println("COMANDOS USB:");
+    Serial.println("F = AVANZAR");
+    Serial.println("B = RETROCEDER");
+    Serial.println("L = IZQUIERDA");
+    Serial.println("R = DERECHA");
+    Serial.println("S = STOP");
+    Serial.println("T = VER SENSORES");
+    Serial.println("V0-V255 = VELOCIDAD");
+    Serial.println("+ / - = AJUSTAR VELOCIDAD");
+  }
+
+  else {
+    Serial.println("COMANDO NO RECONOCIDO");
+  }
+}
+
+// =====================================
+// SENSORES - INICIALIZACION
+// =====================================
+void iniciarSensores() {
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000);   // 100 kHz: mas robusto con ruido de motores
+
+  // BME280 (direccion 0x76 o 0x77)
+  okBME = bme.begin(0x76) || bme.begin(0x77);
+  Serial.println(okBME ? "BME280 OK" : "BME280 NO DETECTADO");
+
+  // MPU6050 (0x68)
+  okMPU = mpu.begin();
+  if (okMPU) {
+    mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
+    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+  }
+  Serial.println(okMPU ? "MPU6050 OK" : "MPU6050 NO DETECTADO");
+
+  // VL53L0X (0x29) en modo continuo (no bloquea el loop)
+  okTOF = lox.begin();
+  if (okTOF) lox.startRangeContinuous(50);
+  Serial.println(okTOF ? "VL53L0X OK" : "VL53L0X NO DETECTADO");
+
+  // GPS
+  Serial2.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+  Serial.println("GPS NEO-6M iniciado (necesita cielo abierto)");
+}
+
+// =====================================
+// SENSORES - LECTURA
+// =====================================
+
+// Se llama en cada vuelta del loop (rapido)
+void leerRapido() {
+
+  // GPS: alimentar el parser con todo lo que llegue
+  while (Serial2.available()) {
+    gps.encode(Serial2.read());
+  }
+
+  // Distancia
+  if (okTOF && lox.isRangeComplete()) {
+    int d = lox.readRange();
+    distanciaMM = (d > 0 && d < 2000) ? d : -1;   // -1 = fuera de rango
+  }
+}
+
+// Se llama a la frecuencia de telemetria
+void leerLento() {
+
+  if (okBME) {
+    temperatura = bme.readTemperature();
+    humedad     = bme.readHumidity();
+    presion     = bme.readPressure() / 100.0F;   // hPa
+  }
+
+  if (okMPU) {
+    sensors_event_t a, g, t;
+    mpu.getEvent(&a, &g, &t);
+
+    ax = a.acceleration.x;
+    ay = a.acceleration.y;
+    az = a.acceleration.z;
+
+    gx = g.gyro.x * 57.2958F;   // rad/s -> grados/s
+    gy = g.gyro.y * 57.2958F;
+    gz = g.gyro.z * 57.2958F;
+
+    roll  = atan2(ay, az) * 57.2958F;
+    pitch = atan2(-ax, sqrt(ay * ay + az * az)) * 57.2958F;
+  }
+}
+
+// =====================================
+// TELEMETRIA POR BLUETOOTH
+//
+// Una linea CSV terminada en \n:
+//  T,temp,hum,pres,dist,roll,pitch,ax,ay,az,gx,gy,gz,fix,lat,lon,alt,sats,vel,prot,alerta
+//
+// En App Inventor (lista 1-based):
+//  1=T  2=temp  3=hum  4=pres  5=dist  6=roll  7=pitch
+//  8=ax 9=ay 10=az  11=gx 12=gy 13=gz
+//  14=fix 15=lat 16=lon 17=alt 18=sats 19=vel 20=prot 21=alerta
+// =====================================
+void enviarTelemetria() {
+
+  if (!SerialBT.hasClient()) return;
+
+  int fix = gps.location.isValid() ? 1 : 0;
+
+  char linea[256];
+
+  snprintf(linea, sizeof(linea),
+           "T,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%d,%.6f,%.6f,%.1f,%d,%.1f,%d,%d",
+           temperatura, humedad, presion,
+           distanciaMM,
+           roll, pitch,
+           ax, ay, az,
+           gx, gy, gz,
+           fix,
+           fix ? gps.location.lat() : 0.0,
+           fix ? gps.location.lng() : 0.0,
+           gps.altitude.isValid() ? gps.altitude.meters() : 0.0,
+           (int)gps.satellites.value(),
+           gps.speed.isValid() ? gps.speed.kmph() : 0.0,
+           proteccion ? 1 : 0,
+           alertaObstaculo ? 1 : 0);
+
+  SerialBT.println(linea);
+}
+
+// =====================================
+// CONFIGURACION INICIAL
+// =====================================
+void setup() {
+
+  Serial.begin(115200);
+  Serial.setTimeout(20);
+
+  int pines[] = {
+    U1_AIN1, U1_AIN2,
+    U1_BIN1, U1_BIN2,
+    U2_AIN1, U2_AIN2,
+    U2_BIN1, U2_BIN2,
+    U1_STBY, U2_STBY
+  };
+
+  for (int i = 0; i < 10; i++) {
+
+    pinMode(pines[i], OUTPUT);
+    digitalWrite(pines[i], LOW);
+  }
+
+  // PWM ESP32 Arduino Core 3.x
+  ledcAttach(U1_PWMA, PWM_FREQ, PWM_RES);
+  ledcAttach(U1_PWMB, PWM_FREQ, PWM_RES);
+
+  ledcAttach(U2_PWMA, PWM_FREQ, PWM_RES);
+  ledcAttach(U2_PWMB, PWM_FREQ, PWM_RES);
+
+  digitalWrite(U1_STBY, HIGH);
+  digitalWrite(U2_STBY, HIGH);
+
+  detener();
+
+  // Sensores
+  iniciarSensores();
+
+  // Bluetooth Classic
+  SerialBT.begin(NOMBRE_BT);
+
+  Serial.println("==============================");
+  Serial.println(" ROBOT EXPLORADOR - TELEMETRIA");
+  Serial.println(" CONTROL BLUETOOTH");
+  Serial.print(" Bluetooth: ");
+  Serial.println(NOMBRE_BT);
+  Serial.println("==============================");
+
+  Serial.println("COMANDOS: 1 2 3 4 5 | 6/7 proteccion");
+  Serial.println("SLIDER: 10-100");
+  Serial.println("USB: ? para ayuda, T para ver sensores");
+}
+
+// =====================================
+// BUCLE PRINCIPAL
+// =====================================
+void loop() {
+
+  // Recibir bytes desde App Inventor
+  while (SerialBT.available()) {
+
+    int b = SerialBT.read();
+
+    procesarByte(b);
+  }
+
+  // Comandos desde monitor serial USB
+  if (Serial.available()) {
+
+    String comando = Serial.readStringUntil('\n');
+
+    procesarComando(comando);
+  }
+
+  // GPS + distancia (rapido)
+  leerRapido();
+
+  // Proteccion anticolision: frena si va hacia adelante y hay obstaculo
+  if (proteccion && dirIzq == 1 && dirDer == 1 && hayObstaculo()) {
+    detener();
+    alertaObstaculo = true;
+    Serial.println("OBSTACULO: MOTORES DETENIDOS");
+  }
+
+  // Seguridad: desconexion Bluetooth
+  static bool eraConectado = false;
+
+  bool conectado = SerialBT.hasClient();
+
+  if (eraConectado && !conectado) {
+
+    detener();
+
+    Serial.println("BLUETOOTH DESCONECTADO: MOTORES DETENIDOS");
+  }
+
+  eraConectado = conectado;
+
+  // Telemetria periodica
+  if (millis() - ultimaTelemetria >= INTERVALO_TELEMETRIA_MS) {
+
+    ultimaTelemetria = millis();
+
+    leerLento();
+    enviarTelemetria();
+  }
+
+  // Actualizar rampa de aceleracion
+  actualizarRampa();
+}
