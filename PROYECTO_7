@@ -1,11 +1,13 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <math.h>
 #include "BluetoothSerial.h"
 
-#include <Adafruit_Sensor.h>
-#include <Adafruit_BME280.h>
-#include <Adafruit_MPU6050.h>
-#include <Adafruit_VL53L0X.h>
+
+
+//   - "TinyGPSPlus" de Mikal Hart
+// BME280/BMP280 y MPU6050 se manejan directo por I2C, sin librerias.
+#include <VL53L0X.h>
 #include <TinyGPSPlus.h>
 
 #if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
@@ -23,14 +25,15 @@ BluetoothSerial SerialBT;
 #define U1_AIN2 33
 #define U1_STBY 26
 
-#define U1_PWMB 12
+#define U1_PWMB 12   
+                     
 #define U1_BIN1 27
 #define U1_BIN2 14
 
 // =====================================
 // TB6612FNG - CONTROLADOR U2
 // =====================================
-#define U2_PWMA 0
+#define U2_PWMA 0    
 #define U2_AIN1 16
 #define U2_AIN2 4
 #define U2_STBY 17
@@ -42,18 +45,20 @@ BluetoothSerial SerialBT;
 // =====================================
 // SENSORES - PINES
 // =====================================
-// I2C compartido: MPU6050 (0x68), VL53L0X (0x29), BME280 (0x76/0x77)
+// I2C compartido: MPU6050 (0x68/0x69), VL53L0X (0x29), BME280 (0x76/0x77)
 #define I2C_SDA 21
 #define I2C_SCL 22
 
 // GPS NEO-6M (UART2)
-//   TX del GPS  -> GPIO15 (solo entrada, perfecto para RX)
-//   RX del GPS  -> GPIO02 (opcional, no es necesario para leer)
+//   TX del GPS -> ESP32 RX. GPIO15 es pin de arranque; si puedes recablear,
+//   GPIO35 o GPIO39 (solo entrada) son mas seguros.
+//   El ESP32 NO necesita transmitir al GPS, asi que GPIO2 queda libre (-1).
 #define GPS_RX_PIN 15
-#define GPS_TX_PIN 02
+#define GPS_TX_PIN -1
 #define GPS_BAUD   9600
+#define GPS_EDAD_MAX_MS 3000   // un fix mas viejo que esto se considera perdido
 
-// Pines libres para futuro: 35, 36, 39, 13
+// Pines libres para futuro: 35, 36, 39, 13, 2
 
 // =====================================
 // CONFIGURACION PWM
@@ -66,10 +71,12 @@ BluetoothSerial SerialBT;
 #define INTERVALO_RAMPA_MS 10
 
 // =====================================
-// TELEMETRIA
+// TELEMETRIA Y SEGURIDAD
 // =====================================
 #define INTERVALO_TELEMETRIA_MS 250
+#define INTERVALO_TOF_MS 10       // consulta del VL53L0X cada 10 ms (antes: en cada vuelta del loop)
 #define UMBRAL_OBSTACULO_MM 150   // frena si hay algo a menos de 15 cm
+#define TIMEOUT_TOF_MS 500        // si el VL53L0X no responde en este tiempo, se considera fallo
 
 int velocidad = 180;
 
@@ -81,6 +88,8 @@ int actIzq = 0, actDer = 0;
 
 unsigned long ultimaRampa = 0;
 unsigned long ultimaTelemetria = 0;
+unsigned long ultimaLecturaTOF = 0;
+unsigned long ultimaConsultaTOF = 0;
 
 // Inversion de motores
 bool invM1A = false;
@@ -89,12 +98,23 @@ bool invM2A = false;
 bool invM2B = false;
 
 // Objetos de sensores
-Adafruit_BME280 bme;
-Adafruit_MPU6050 mpu;
-Adafruit_VL53L0X lox;
+VL53L0X tof;
 TinyGPSPlus gps;
 
+// Ultima posicion GPS valida (para que el marcador del mapa no salte a 0,0 si se pierde el fix)
+double ultimaLat = 0.0;
+double ultimaLon = 0.0;
+
+// MPU6050: direccion detectada automaticamente (0x68 o 0x69)
+uint8_t mpuAddr = 0x68;
+
+// BME280 / BMP280: direccion e ID detectados automaticamente
+uint8_t bmeAddr = 0x76;
+uint8_t bmeId = 0;
+bool bmeTieneHumedad = false;
+
 bool okBME = false, okMPU = false, okTOF = false;
+bool tofSinDatos = false;
 
 // Ultimas lecturas
 float temperatura = 0, humedad = 0, presion = 0;
@@ -106,6 +126,263 @@ float roll = 0, pitch = 0;
 // Proteccion anticolision
 bool proteccion = true;
 bool alertaObstaculo = false;
+
+// =====================================
+// UTILIDADES I2C
+// =====================================
+bool i2cLeer(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+
+  if (Wire.requestFrom((uint8_t)addr, (size_t)len, true) != len) return false;
+
+  for (uint8_t i = 0; i < len; i++) buf[i] = Wire.read();
+  return true;
+}
+
+uint8_t i2cLeer8(uint8_t addr, uint8_t reg) {
+  uint8_t v = 0;
+  i2cLeer(addr, reg, &v, 1);
+  return v;
+}
+
+void i2cEscribir8(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+// =====================================
+// BME280 / BMP280 SIN LIBRERIA
+// Chip ID: 0x60 = BME280 (con humedad), 0x56/0x57/0x58 = BMP280 (sin humedad)
+// =====================================
+struct BmeCal {
+  uint16_t T1; int16_t T2, T3;
+  uint16_t P1; int16_t P2, P3, P4, P5, P6, P7, P8, P9;
+  uint8_t  H1; int16_t H2; uint8_t H3; int16_t H4, H5; int8_t H6;
+} cal;
+
+int32_t bmeTFine = 0;
+
+bool bmeIniciar() {
+
+  const uint8_t direcciones[] = {0x76, 0x77};
+  bool encontrado = false;
+
+  for (uint8_t a : direcciones) {
+    uint8_t id = 0;
+    if (i2cLeer(a, 0xD0, &id, 1) && (id == 0x60 || id == 0x58 || id == 0x57 || id == 0x56)) {
+      bmeAddr = a;
+      bmeId = id;
+      encontrado = true;
+      break;
+    }
+  }
+
+  if (!encontrado) return false;
+
+  bmeTieneHumedad = (bmeId == 0x60);
+
+  i2cEscribir8(bmeAddr, 0xE0, 0xB6);   // reset por software
+  delay(10);
+
+  // Calibracion de temperatura y presion (24 bytes desde 0x88)
+  uint8_t b[24];
+  if (!i2cLeer(bmeAddr, 0x88, b, 24)) return false;
+
+  cal.T1 = (uint16_t)(b[0]  | (b[1]  << 8));
+  cal.T2 = (int16_t) (b[2]  | (b[3]  << 8));
+  cal.T3 = (int16_t) (b[4]  | (b[5]  << 8));
+  cal.P1 = (uint16_t)(b[6]  | (b[7]  << 8));
+  cal.P2 = (int16_t) (b[8]  | (b[9]  << 8));
+  cal.P3 = (int16_t) (b[10] | (b[11] << 8));
+  cal.P4 = (int16_t) (b[12] | (b[13] << 8));
+  cal.P5 = (int16_t) (b[14] | (b[15] << 8));
+  cal.P6 = (int16_t) (b[16] | (b[17] << 8));
+  cal.P7 = (int16_t) (b[18] | (b[19] << 8));
+  cal.P8 = (int16_t) (b[20] | (b[21] << 8));
+  cal.P9 = (int16_t) (b[22] | (b[23] << 8));
+
+  if (bmeTieneHumedad) {
+    cal.H1 = i2cLeer8(bmeAddr, 0xA1);
+
+    uint8_t h[7];
+    if (!i2cLeer(bmeAddr, 0xE1, h, 7)) return false;
+
+    cal.H2 = (int16_t)(h[0] | (h[1] << 8));
+    cal.H3 = h[2];
+    cal.H4 = (int16_t)(((int8_t)h[3] << 4) | (h[4] & 0x0F));
+    cal.H5 = (int16_t)(((int8_t)h[5] << 4) | (h[4] >> 4));
+    cal.H6 = (int8_t)h[6];
+
+    i2cEscribir8(bmeAddr, 0xF2, 0x01);   // humedad x1 (debe ir antes de 0xF4)
+  }
+
+  i2cEscribir8(bmeAddr, 0xF5, 0x10);     // filtro IIR x4
+  i2cEscribir8(bmeAddr, 0xF4, 0x27);     // temp x1, presion x1, modo normal
+
+  delay(20);
+  return true;
+}
+
+bool bmeLeer() {
+
+  uint8_t d[8];
+  uint8_t n = bmeTieneHumedad ? 8 : 6;
+
+  if (!i2cLeer(bmeAddr, 0xF7, d, n)) return false;
+
+  int32_t adcP = ((int32_t)d[0] << 12) | ((int32_t)d[1] << 4) | (d[2] >> 4);
+  int32_t adcT = ((int32_t)d[3] << 12) | ((int32_t)d[4] << 4) | (d[5] >> 4);
+
+  // ---- Temperatura ----
+  int32_t v1 = ((((adcT >> 3) - ((int32_t)cal.T1 << 1))) * ((int32_t)cal.T2)) >> 11;
+  int32_t v2 = (((((adcT >> 4) - ((int32_t)cal.T1)) *
+                  ((adcT >> 4) - ((int32_t)cal.T1))) >> 12) * ((int32_t)cal.T3)) >> 14;
+  bmeTFine = v1 + v2;
+  float t = ((bmeTFine * 5 + 128) >> 8) / 100.0f;
+
+  // ---- Presion ----
+  int64_t p1 = (int64_t)bmeTFine - 128000;
+  int64_t p2 = p1 * p1 * (int64_t)cal.P6;
+  p2 = p2 + ((p1 * (int64_t)cal.P5) << 17);
+  p2 = p2 + (((int64_t)cal.P4) << 35);
+  p1 = ((p1 * p1 * (int64_t)cal.P3) >> 8) + ((p1 * (int64_t)cal.P2) << 12);
+  p1 = (((((int64_t)1) << 47) + p1)) * ((int64_t)cal.P1) >> 33;
+
+  float p = 0;
+  if (p1 != 0) {
+    int64_t pr = 1048576 - adcP;
+    pr = (((pr << 31) - p2) * 3125) / p1;
+    p1 = (((int64_t)cal.P9) * (pr >> 13) * (pr >> 13)) >> 25;
+    p2 = (((int64_t)cal.P8) * pr) >> 19;
+    pr = ((pr + p1 + p2) >> 8) + (((int64_t)cal.P7) << 4);
+    p = (pr / 256.0f) / 100.0f;   // Pa -> hPa
+  }
+
+  // ---- Humedad (solo BME280) ----
+  float h = 0;
+  if (bmeTieneHumedad) {
+    int32_t adcH = ((int32_t)d[6] << 8) | d[7];
+
+    int32_t x = bmeTFine - 76800;
+    x = (((((adcH << 14) - (((int32_t)cal.H4) << 20) - (((int32_t)cal.H5) * x)) + 16384) >> 15) *
+         (((((((x * ((int32_t)cal.H6)) >> 10) * (((x * ((int32_t)cal.H3)) >> 11) + 32768)) >> 10) + 2097152) *
+           ((int32_t)cal.H2) + 8192) >> 14));
+    x = x - (((((x >> 15) * (x >> 15)) >> 7) * ((int32_t)cal.H1)) >> 4);
+    x = (x < 0) ? 0 : x;
+    x = (x > 419430400) ? 419430400 : x;
+    h = (x >> 12) / 1024.0f;
+  }
+
+  temperatura = isnan(t) ? 0 : t;
+  presion     = isnan(p) ? 0 : p;
+  humedad     = isnan(h) ? 0 : h;
+
+  return true;
+}
+
+// =====================================
+// MPU6050 SIN LIBRERIA (compatible con clones)
+// =====================================
+bool mpuIniciar() {
+
+  // Probar 0x68 y luego 0x69 (si AD0 esta en HIGH)
+  const uint8_t direcciones[] = {0x68, 0x69};
+  bool encontrado = false;
+
+  for (uint8_t a : direcciones) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      mpuAddr = a;
+      encontrado = true;
+      break;
+    }
+  }
+
+  if (!encontrado) return false;
+
+  // WHO_AM_I solo informativo (los clones devuelven valores distintos)
+  Serial.printf("MPU en 0x%02X, WHO_AM_I = 0x%02X\n", mpuAddr, i2cLeer8(mpuAddr, 0x75));
+
+  i2cEscribir8(mpuAddr, 0x6B, 0x00);  // despertar
+  delay(50);
+  i2cEscribir8(mpuAddr, 0x1A, 0x04);  // filtro ~21 Hz
+  i2cEscribir8(mpuAddr, 0x1B, 0x08);  // giro +-500 grados/s
+  i2cEscribir8(mpuAddr, 0x1C, 0x08);  // acelerometro +-4 g
+
+  return true;
+}
+
+bool mpuLeer() {
+
+  uint8_t d[14];
+  if (!i2cLeer(mpuAddr, 0x3B, d, 14)) return false;
+
+  int16_t r[7];
+  for (int i = 0; i < 7; i++) {
+    r[i] = (int16_t)((d[i * 2] << 8) | d[i * 2 + 1]);
+  }
+
+  // r[3] es temperatura interna (no se usa)
+  ax = r[0] / 8192.0f * 9.80665f;
+  ay = r[1] / 8192.0f * 9.80665f;
+  az = r[2] / 8192.0f * 9.80665f;
+
+  gx = r[4] / 65.5f;
+  gy = r[5] / 65.5f;
+  gz = r[6] / 65.5f;
+
+  roll  = atan2f(ay, az) * 57.2958f;
+  pitch = atan2f(-ax, sqrtf(ay * ay + az * az)) * 57.2958f;
+
+  return true;
+}
+
+// =====================================
+// ESCANER I2C (comando USB "I")
+// =====================================
+void escanearI2C() {
+
+  Serial.println("---- ESCANER I2C ----");
+
+  int total = 0;
+
+  for (uint8_t a = 1; a < 127; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf("Dispositivo en 0x%02X\n", a);
+      total++;
+    }
+  }
+
+  if (total == 0) Serial.println("No se encontro ningun dispositivo I2C");
+
+  // ID del BME/BMP280: 0x60 = BME280, 0x58 = BMP280
+  const uint8_t dirBME[] = {0x76, 0x77};
+  for (uint8_t a : dirBME) {
+    uint8_t id;
+    if (i2cLeer(a, 0xD0, &id, 1)) Serial.printf("Chip 0x%02X ID = 0x%02X\n", a, id);
+  }
+
+  // WHO_AM_I del MPU
+  const uint8_t dirMPU[] = {0x68, 0x69};
+  for (uint8_t a : dirMPU) {
+    uint8_t id;
+    if (i2cLeer(a, 0x75, &id, 1)) Serial.printf("MPU 0x%02X WHO_AM_I = 0x%02X\n", a, id);
+  }
+}
+
+// =====================================
+// GPS: fix valido y reciente
+// (isValid() de TinyGPS++ se queda en true para siempre tras el primer fix,
+//  por eso tambien se revisa la edad del dato)
+// =====================================
+bool gpsConFix() {
+  return gps.location.isValid() && gps.location.age() < GPS_EDAD_MAX_MS;
+}
 
 // =====================================
 // ESCALA DE VELOCIDAD
@@ -236,18 +513,22 @@ bool hayObstaculo() {
   return (distanciaMM > 0 && distanciaMM < UMBRAL_OBSTACULO_MM);
 }
 
-void avanzar() {
+// Devuelve true si el avance fue permitido
+bool avanzar() {
 
   // No arrancar hacia adelante si hay un obstaculo cerca
-  if (proteccion && hayObstaculo()) {
+  // o si el sensor de distancia dejo de responder
+  if (proteccion && (hayObstaculo() || tofSinDatos)) {
     alertaObstaculo = true;
     detener();
-    Serial.println("OBSTACULO: AVANCE BLOQUEADO");
-    return;
+    Serial.println(tofSinDatos ? "SENSOR DISTANCIA SIN DATOS: AVANCE BLOQUEADO"
+                               : "OBSTACULO: AVANCE BLOQUEADO");
+    return false;
   }
 
   alertaObstaculo = false;
   mover(1, 1);
+  return true;
 }
 
 void retroceder() {
@@ -299,8 +580,7 @@ void procesarByte(int b) {
   switch (b) {
 
     case 1:
-      avanzar();
-      Serial.println("AVANZANDO");
+      if (avanzar()) Serial.println("AVANZANDO");
       break;
 
     case 2:
@@ -350,14 +630,24 @@ void procesarByte(int b) {
 // =====================================
 void imprimirTelemetriaUSB() {
   Serial.println("---- SENSORES ----");
-  Serial.printf("BME280  : %.1f C  %.1f %%  %.1f hPa  %s\n",
-                temperatura, humedad, presion, okBME ? "OK" : "NO DETECTADO");
-  Serial.printf("VL53L0X : %d mm  %s\n", distanciaMM, okTOF ? "OK" : "NO DETECTADO");
+
+  if (okBME && bmeTieneHumedad) {
+    Serial.printf("BME280  : %.1f C  %.1f %%  %.1f hPa  OK\n", temperatura, humedad, presion);
+  } else if (okBME) {
+    Serial.printf("BMP280  : %.1f C  %.1f hPa  OK (sin humedad)\n", temperatura, presion);
+  } else {
+    Serial.println("BME/BMP280 : NO DETECTADO");
+  }
+
+  Serial.printf("VL53L0X : %d mm  %s\n", distanciaMM,
+                !okTOF ? "NO DETECTADO" : (tofSinDatos ? "SIN DATOS" : "OK"));
   Serial.printf("MPU6050 : roll %.1f pitch %.1f  %s\n", roll, pitch, okMPU ? "OK" : "NO DETECTADO");
-  Serial.printf("GPS     : fix=%d sats=%d lat=%.6f lon=%.6f alt=%.1f\n",
-                gps.location.isValid(), gps.satellites.value(),
-                gps.location.lat(), gps.location.lng(), gps.altitude.meters());
-  Serial.printf("GPS chars procesados: %lu\n", gps.charsProcessed());
+  Serial.printf("GPS     : fix=%d sats=%d hdop=%.1f lat=%.6f lon=%.6f alt=%.1f\n",
+                gpsConFix(), (int)gps.satellites.value(),
+                gps.hdop.isValid() ? gps.hdop.hdop() : 99.9,
+                ultimaLat, ultimaLon, gps.altitude.meters());
+  Serial.printf("GPS chars procesados: %lu  (si es 0: revisa cableado TX/RX del GPS)\n",
+                gps.charsProcessed());
 }
 
 void procesarComando(String comando) {
@@ -368,8 +658,7 @@ void procesarComando(String comando) {
   if (comando.length() == 0) return;
 
   if (comando == "F") {
-    avanzar();
-    Serial.println("AVANZANDO");
+    if (avanzar()) Serial.println("AVANZANDO");
   }
 
   else if (comando == "B") {
@@ -404,6 +693,10 @@ void procesarComando(String comando) {
     imprimirTelemetriaUSB();
   }
 
+  else if (comando == "I") {
+    escanearI2C();
+  }
+
   else if (comando.startsWith("V")) {
     cambiarVelocidad(comando.substring(1).toInt());
   }
@@ -417,6 +710,7 @@ void procesarComando(String comando) {
     Serial.println("R = DERECHA");
     Serial.println("S = STOP");
     Serial.println("T = VER SENSORES");
+    Serial.println("I = ESCANER I2C (direcciones e IDs de chips)");
     Serial.println("V0-V255 = VELOCIDAD");
     Serial.println("+ / - = AJUSTAR VELOCIDAD");
   }
@@ -433,26 +727,31 @@ void iniciarSensores() {
 
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(100000);   // 100 kHz: mas robusto con ruido de motores
+  Wire.setTimeOut(50);     // evita que un sensor colgado bloquee todo el loop
 
-  // BME280 (direccion 0x76 o 0x77)
-  okBME = bme.begin(0x76) || bme.begin(0x77);
-  Serial.println(okBME ? "BME280 OK" : "BME280 NO DETECTADO");
+  escanearI2C();           // diagnostico al arrancar (ver monitor serial)
 
-  // MPU6050 (0x68)
-  okMPU = mpu.begin();
-  if (okMPU) {
-    mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
-    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
-    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+  // BME280 / BMP280 (0x76 o 0x77)
+  okBME = bmeIniciar();
+  if (okBME) {
+    Serial.println(bmeTieneHumedad ? "BME280 OK" : "BMP280 OK (sin humedad)");
+  } else {
+    Serial.println("BME/BMP280 NO DETECTADO");
   }
+
+  // MPU6050 (0x68 o 0x69)
+  okMPU = mpuIniciar();
   Serial.println(okMPU ? "MPU6050 OK" : "MPU6050 NO DETECTADO");
 
   // VL53L0X (0x29) en modo continuo (no bloquea el loop)
-  okTOF = lox.begin();
-  if (okTOF) lox.startRangeContinuous(50);
+  tof.setTimeout(500);
+  okTOF = tof.init();
+  if (okTOF) tof.startContinuous(50);
+  ultimaLecturaTOF = millis();
   Serial.println(okTOF ? "VL53L0X OK" : "VL53L0X NO DETECTADO");
 
-  // GPS
+  // GPS (solo recepcion: TX = -1)
+  Serial2.setRxBufferSize(512);
   Serial2.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
   Serial.println("GPS NEO-6M iniciado (necesita cielo abierto)");
 }
@@ -469,73 +768,86 @@ void leerRapido() {
     gps.encode(Serial2.read());
   }
 
-  // Distancia
-  if (okTOF && lox.isRangeComplete()) {
-    int d = lox.readRange();
-    distanciaMM = (d > 0 && d < 2000) ? d : -1;   // -1 = fuera de rango
+  // Guardar la ultima posicion valida
+  if (gps.location.isUpdated() && gps.location.isValid()) {
+    ultimaLat = gps.location.lat();
+    ultimaLon = gps.location.lng();
   }
+
+  // Distancia: se consulta cada INTERVALO_TOF_MS (no en cada vuelta) y no bloquea
+  if (okTOF && millis() - ultimaConsultaTOF >= INTERVALO_TOF_MS) {
+
+    ultimaConsultaTOF = millis();
+
+    if ((tof.readReg(VL53L0X::RESULT_INTERRUPT_STATUS) & 0x07) != 0) {
+      int d = tof.readRangeContinuousMillimeters();
+      distanciaMM = (d > 0 && d < 2000) ? d : -1;   // -1 = fuera de rango
+      ultimaLecturaTOF = millis();
+    }
+  }
+
+  // Deteccion de fallo del sensor de distancia
+  tofSinDatos = okTOF && (millis() - ultimaLecturaTOF > TIMEOUT_TOF_MS);
+  if (tofSinDatos) distanciaMM = -1;
 }
 
 // Se llama a la frecuencia de telemetria
 void leerLento() {
 
-  if (okBME) {
-    temperatura = bme.readTemperature();
-    humedad     = bme.readHumidity();
-    presion     = bme.readPressure() / 100.0F;   // hPa
-  }
+  if (okBME) bmeLeer();
 
-  if (okMPU) {
-    sensors_event_t a, g, t;
-    mpu.getEvent(&a, &g, &t);
-
-    ax = a.acceleration.x;
-    ay = a.acceleration.y;
-    az = a.acceleration.z;
-
-    gx = g.gyro.x * 57.2958F;   // rad/s -> grados/s
-    gy = g.gyro.y * 57.2958F;
-    gz = g.gyro.z * 57.2958F;
-
-    roll  = atan2(ay, az) * 57.2958F;
-    pitch = atan2(-ax, sqrt(ay * ay + az * az)) * 57.2958F;
-  }
+  if (okMPU) mpuLeer();
 }
 
 // =====================================
 // TELEMETRIA POR BLUETOOTH
 //
-// Una linea CSV terminada en \n:
-//  T,temp,hum,pres,dist,roll,pitch,ax,ay,az,gx,gy,gz,fix,lat,lon,alt,sats,vel,prot,alerta
+// Una linea CSV terminada en \r\n:
+//  T,temp,hum,pres,dist,roll,pitch,ax,ay,az,gx,gy,gz,fix,lat,lon,alt,sats,vel,prot,alerta,hdop,rumbo
 //
 // En App Inventor (lista 1-based):
 //  1=T  2=temp  3=hum  4=pres  5=dist  6=roll  7=pitch
 //  8=ax 9=ay 10=az  11=gx 12=gy 13=gz
 //  14=fix 15=lat 16=lon 17=alt 18=sats 19=vel 20=prot 21=alerta
+//  22=hdop (precision: menor es mejor, <2 es excelente)
+//  23=rumbo (grados, 0=Norte)
+//
+// fix = 1: posicion actual valida.
+// fix = 0: sin senal; lat/lon son la ULTIMA posicion conocida (0,0 si nunca hubo fix).
 // =====================================
 void enviarTelemetria() {
 
   if (!SerialBT.hasClient()) return;
 
-  int fix = gps.location.isValid() ? 1 : 0;
+  int fix = gpsConFix() ? 1 : 0;
 
-  char linea[256];
+  // Proteccion contra NaN en el CSV
+  float rollOK  = isnan(roll)  ? 0 : roll;
+  float pitchOK = isnan(pitch) ? 0 : pitch;
+
+  // Velocidad GPS: ignorar el ruido cuando esta parado (< 1 km/h)
+  double velKmh = (fix && gps.speed.isValid()) ? gps.speed.kmph() : 0.0;
+  if (velKmh < 1.0) velKmh = 0.0;
+
+  char linea[300];
 
   snprintf(linea, sizeof(linea),
-           "T,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%d,%.6f,%.6f,%.1f,%d,%.1f,%d,%d",
+           "T,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%d,%.6f,%.6f,%.1f,%d,%.1f,%d,%d,%.1f,%.0f",
            temperatura, humedad, presion,
            distanciaMM,
-           roll, pitch,
+           rollOK, pitchOK,
            ax, ay, az,
            gx, gy, gz,
            fix,
-           fix ? gps.location.lat() : 0.0,
-           fix ? gps.location.lng() : 0.0,
+           ultimaLat,
+           ultimaLon,
            gps.altitude.isValid() ? gps.altitude.meters() : 0.0,
            (int)gps.satellites.value(),
-           gps.speed.isValid() ? gps.speed.kmph() : 0.0,
+           velKmh,
            proteccion ? 1 : 0,
-           alertaObstaculo ? 1 : 0);
+           alertaObstaculo ? 1 : 0,
+           gps.hdop.isValid() ? gps.hdop.hdop() : 99.9,
+           (fix && gps.course.isValid()) ? gps.course.deg() : 0.0);
 
   SerialBT.println(linea);
 }
@@ -589,7 +901,7 @@ void setup() {
 
   Serial.println("COMANDOS: 1 2 3 4 5 | 6/7 proteccion");
   Serial.println("SLIDER: 10-100");
-  Serial.println("USB: ? para ayuda, T para ver sensores");
+  Serial.println("USB: ? para ayuda, T para ver sensores, I para escaner I2C");
 }
 
 // =====================================
@@ -617,10 +929,12 @@ void loop() {
   leerRapido();
 
   // Proteccion anticolision: frena si va hacia adelante y hay obstaculo
-  if (proteccion && dirIzq == 1 && dirDer == 1 && hayObstaculo()) {
+  // o si el sensor de distancia dejo de responder
+  if (proteccion && dirIzq == 1 && dirDer == 1 && (hayObstaculo() || tofSinDatos)) {
     detener();
     alertaObstaculo = true;
-    Serial.println("OBSTACULO: MOTORES DETENIDOS");
+    Serial.println(tofSinDatos ? "SENSOR DISTANCIA SIN DATOS: MOTORES DETENIDOS"
+                               : "OBSTACULO: MOTORES DETENIDOS");
   }
 
   // Seguridad: desconexion Bluetooth
