@@ -1,122 +1,280 @@
 #include <Arduino.h>
+#include <stdarg.h>
+#include <Preferences.h>
 #include "BluetoothSerial.h"
 
 // =====================================================
-// BRAZO ROBOTICO 4 GDL (SG90) - ESP32 + BLUETOOTH CLASICO
-//
-// Sin librerias externas de servos: usa el PWM (LEDC) del ESP32.
-// Requiere ESP32 Arduino Core 3.x (igual que tu robot).
-//
-// Articulaciones (cambia los nombres si tu brazo es distinto):
-//   1 = BASE (giro)   2 = HOMBRO   3 = CODO   4 = PINZA
-//
-// PROTOCOLO (texto, una orden por linea terminada en \n):
-//   1:90            -> servo 1 a 90 grados (servos 1 a 4)
-//   A:90,90,90,60   -> los 4 servos a la vez (base,hombro,codo,pinza)
-//   H               -> posicion de reposo (HOME)
-//   V:3             -> velocidad de movimiento (1 lento ... 20 rapido)
-//   ?               -> ayuda (solo por USB)
-//
-// ALIMENTACION (IMPORTANTE):
-//   - Los servos van a una fuente de 5 V externa de 2 A o mas
-//     (pila/bateria con regulador, NO el pin 5V ni el USB del ESP32).
-//   - Une el GND de la fuente con el GND del ESP32.
-//   - Pon un capacitor de 470 a 1000 uF entre 5V y GND, cerca de los servos.
-//   - Cables SG90: marron = GND, rojo = 5V, naranja = senal.
+// BRAZO ROBOTICO 4 GDL (SG90)
+// ESP32 + BLUETOOTH CLASICO + APP INVENTOR
+
+// COMUNICACION:
+//   Bluetooth: BrazoRobot
+//   USB: Monitor Serial 115200
 // =====================================================
 
 #if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
-#error Bluetooth clasico no disponible: usa un ESP32 normal (no S2/S3/C3).
+#error Bluetooth clasico no disponible: usa ESP32 normal.
 #endif
 
 BluetoothSerial SerialBT;
+Preferences prefs;
+
 #define NOMBRE_BT "BrazoRobot"
 
-// ---------- Servos ----------
+// =====================================
+// CONFIGURACION DE SERVOS
+// =====================================
+
 #define NUM_SERVOS 4
 
-// Pines seguros (no son pines de arranque ni solo-entrada)
-const uint8_t PIN_SERVO[NUM_SERVOS] = {25, 26, 27, 33};
+const uint8_t PIN_SERVO[NUM_SERVOS] = {
+  5, 18, 19, 21
+};
 
-const char* NOMBRE_SERVO[NUM_SERVOS] = {"BASE", "HOMBRO", "CODO", "PINZA"};
+const char* NOMBRE_SERVO[NUM_SERVOS] = {
+  "BASE", "HOMBRO", "CODO", "PINZA"
+};
 
-// Limites mecanicos: ajustalos a tu brazo para no forzar los servos.
-// (Una pinza que intenta cerrarse mas de lo posible quema el SG90.)
-const int ANG_MIN[NUM_SERVOS]  = {  0,   0,   0,  20};
-const int ANG_MAX[NUM_SERVOS]  = {180, 180, 180, 110};
+// =====================================
+// LIMITES DE MOVIMIENTO
+// =====================================
 
-// Posicion de reposo. Debe coincidir con la posicion inicial de los sliders en la app.
-const int ANG_HOME[NUM_SERVOS] = { 90,  90,  90,  60};
+const int ANG_MIN[NUM_SERVOS] = {
+  0, 0, 0, 0
+};
 
-// ---------- PWM de servo ----------
-#define SERVO_FREQ     50      // 50 Hz = periodo de 20 ms
-#define SERVO_RES      14      // 14 bits = 16384 pasos por periodo
-#define PULSO_MIN_US   500     // pulso para 0 grados   (si el servo zumba en el tope: 600)
-#define PULSO_MAX_US   2400    // pulso para 180 grados (si el servo zumba en el tope: 2300)
+const int ANG_MAX[NUM_SERVOS] = {
+  180, 180, 180, 110
+};
 
-// ---------- Movimiento suave ----------
+// Posicion HOME (tambien la de la primera vez que se enciende)
+const int ANG_HOME[NUM_SERVOS] = {
+  0, 0, 0, 0
+};
+
+// =====================================
+// CONFIGURACION PWM
+// =====================================
+
+#define SERVO_FREQ     50
+#define SERVO_RES      14
+
+#define PULSO_MIN_US   500
+#define PULSO_MAX_US   2400
+
+// =====================================
+// MOVIMIENTO SUAVE
+// =====================================
+
 #define INTERVALO_MOVIMIENTO_MS 15
-int pasoGrados = 3;            // grados por paso (velocidad)
+
+int pasoGrados = 3;
 
 int actual[NUM_SERVOS];
 int objetivo[NUM_SERVOS];
+
+// =====================================
+// MEMORIA DE POSICION
+// =====================================
+
+#define ESPERA_GUARDAR_MS 2000   // tiempo quieto antes de guardar
+
+int guardado[NUM_SERVOS];        // lo que hay en flash
+unsigned long ultimoMovimiento = 0;
 
 String bufBT = "";
 String bufUSB = "";
 
 // =====================================
-// SERVOS
+// RESPUESTAS USB Y BLUETOOTH
 // =====================================
+
+void responder(const char* fmt, ...) {
+
+  char msg[96];
+
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, args);
+  va_end(args);
+
+  Serial.println(msg);
+
+  if (SerialBT.hasClient()) {
+    SerialBT.println(msg);
+  }
+}
+
+// =====================================
+// GUARDAR / CARGAR POSICION
+// =====================================
+
+void cargarPosicion() {
+
+  prefs.begin("brazo", true);   // solo lectura
+
+  for (int i = 0; i < NUM_SERVOS; i++) {
+
+    char clave[4];
+    snprintf(clave, sizeof(clave), "s%d", i);
+
+    int v = prefs.getInt(clave, ANG_HOME[i]);
+
+    actual[i] = objetivo[i] = guardado[i] =
+      constrain(v, ANG_MIN[i], ANG_MAX[i]);
+  }
+
+  prefs.end();
+}
+
+void guardarPosicionSiHaceFalta() {
+
+  // Solo si todos llegaron a su objetivo y llevan quietos un rato
+  for (int i = 0; i < NUM_SERVOS; i++) {
+    if (actual[i] != objetivo[i]) return;
+  }
+
+  if (millis() - ultimoMovimiento < ESPERA_GUARDAR_MS) return;
+
+  // Solo si algo cambio respecto a lo guardado (cuida la flash)
+  bool cambio = false;
+  for (int i = 0; i < NUM_SERVOS; i++) {
+    if (actual[i] != guardado[i]) cambio = true;
+  }
+  if (!cambio) return;
+
+  prefs.begin("brazo", false);
+
+  for (int i = 0; i < NUM_SERVOS; i++) {
+
+    char clave[4];
+    snprintf(clave, sizeof(clave), "s%d", i);
+
+    prefs.putInt(clave, actual[i]);
+    guardado[i] = actual[i];
+  }
+
+  prefs.end();
+
+  Serial.println("Posicion guardada en memoria");
+}
+
+// =====================================
+// CONTROL DE SERVOS
+// =====================================
+
 void escribirServo(int i, int angulo) {
 
-  int us = map(angulo, 0, 180, PULSO_MIN_US, PULSO_MAX_US);
+  int us = map(
+    angulo,
+    0,
+    180,
+    PULSO_MIN_US,
+    PULSO_MAX_US
+  );
 
-  uint32_t duty = (uint32_t)us * ((1UL << SERVO_RES) - 1) / 20000UL;
+  uint32_t duty =
+    (uint32_t)us *
+    ((1UL << SERVO_RES) - 1) / 20000UL;
 
   ledcWrite(PIN_SERVO[i], duty);
 }
 
 void fijarObjetivo(int i, int angulo) {
-  objetivo[i] = constrain(angulo, ANG_MIN[i], ANG_MAX[i]);
+
+  objetivo[i] = constrain(
+    angulo,
+    ANG_MIN[i],
+    ANG_MAX[i]
+  );
 }
 
 void irAHome() {
-  for (int i = 0; i < NUM_SERVOS; i++) fijarObjetivo(i, ANG_HOME[i]);
+
+  for (int i = 0; i < NUM_SERVOS; i++) {
+    fijarObjetivo(i, ANG_HOME[i]);
+  }
+
+  responder("HOME");
 }
 
-// Acerca cada servo a su objetivo poco a poco (evita tirones y picos de corriente)
+// =====================================
+// MOVIMIENTO PROGRESIVO
+// =====================================
+
 void moverServos() {
 
   static unsigned long ultimo = 0;
 
-  if (millis() - ultimo < INTERVALO_MOVIMIENTO_MS) return;
+  if (millis() - ultimo < INTERVALO_MOVIMIENTO_MS) {
+    return;
+  }
+
   ultimo = millis();
 
   for (int i = 0; i < NUM_SERVOS; i++) {
 
-    if (actual[i] == objetivo[i]) continue;
+    if (actual[i] == objetivo[i]) {
+      continue;
+    }
 
-    if (actual[i] < objetivo[i]) actual[i] = min(actual[i] + pasoGrados, objetivo[i]);
-    else                         actual[i] = max(actual[i] - pasoGrados, objetivo[i]);
+    if (actual[i] < objetivo[i]) {
+
+      actual[i] = min(
+        actual[i] + pasoGrados,
+        objetivo[i]
+      );
+
+    } else {
+
+      actual[i] = max(
+        actual[i] - pasoGrados,
+        objetivo[i]
+      );
+    }
 
     escribirServo(i, actual[i]);
+    ultimoMovimiento = millis();
   }
 }
 
 // =====================================
-// PROCESAR ORDENES
+// AYUDA
 // =====================================
+
 void imprimirAyuda() {
-  Serial.println("COMANDOS:");
-  Serial.println("  1:90 .. 4:90      mover un servo (grados)");
-  Serial.println("  A:90,90,90,60     mover los 4 a la vez");
-  Serial.println("  H                 posicion HOME");
-  Serial.println("  V:1 .. V:20       velocidad");
+
+  responder("==============================");
+  responder(" BRAZO ROBOTICO 4 GDL");
+  responder("==============================");
+
+  responder("1:90 = BASE");
+  responder("2:90 = HOMBRO");
+  responder("3:90 = CODO");
+  responder("4:60 = PINZA");
+
+  responder("A:90,90,90,60 = TODOS");
+  responder("H = HOME");
+  responder("V:1 a V:20 = VELOCIDAD");
+
+  responder("------------------------------");
+
   for (int i = 0; i < NUM_SERVOS; i++) {
-    Serial.printf("  Servo %d = %s (GPIO%d, %d-%d grados)\n",
-                  i + 1, NOMBRE_SERVO[i], PIN_SERVO[i], ANG_MIN[i], ANG_MAX[i]);
+
+    responder(
+      "Servo %d = %s | GPIO %d | Rango %d-%d",
+      i + 1,
+      NOMBRE_SERVO[i],
+      PIN_SERVO[i],
+      ANG_MIN[i],
+      ANG_MAX[i]
+    );
   }
 }
+
+// =====================================
+// PROCESAMIENTO DE COMANDOS
+// =====================================
 
 void procesarLinea(String s) {
 
@@ -128,28 +286,53 @@ void procesarLinea(String s) {
   const char* c = s.c_str();
 
   if (s == "H") {
+
     irAHome();
-    Serial.println("HOME");
   }
 
   else if (s == "?") {
+
     imprimirAyuda();
   }
 
   else if (s.startsWith("V:")) {
-    pasoGrados = constrain(s.substring(2).toInt(), 1, 20);
-    Serial.printf("VELOCIDAD: %d\n", pasoGrados);
+
+    pasoGrados = constrain(
+      s.substring(2).toInt(),
+      1,
+      20
+    );
+
+    responder("VELOCIDAD: %d", pasoGrados);
   }
 
   else if (s.startsWith("A:")) {
 
     int a[NUM_SERVOS];
 
-    if (sscanf(c, "A:%d,%d,%d,%d", &a[0], &a[1], &a[2], &a[3]) == NUM_SERVOS) {
-      for (int i = 0; i < NUM_SERVOS; i++) fijarObjetivo(i, a[i]);
-      Serial.printf("A: %d %d %d %d\n", objetivo[0], objetivo[1], objetivo[2], objetivo[3]);
+    if (
+      sscanf(
+        c,
+        "A:%d,%d,%d,%d",
+        &a[0], &a[1], &a[2], &a[3]
+      ) == NUM_SERVOS
+    ) {
+
+      for (int i = 0; i < NUM_SERVOS; i++) {
+        fijarObjetivo(i, a[i]);
+      }
+
+      responder(
+        "OBJETIVOS: %d,%d,%d,%d",
+        objetivo[0],
+        objetivo[1],
+        objetivo[2],
+        objetivo[3]
+      );
+
     } else {
-      Serial.println("FORMATO INVALIDO (usa A:90,90,90,60)");
+
+      responder("FORMATO INVALIDO");
     }
   }
 
@@ -157,17 +340,36 @@ void procesarLinea(String s) {
 
     int id, ang;
 
-    if (sscanf(c, "%d:%d", &id, &ang) == 2 && id >= 1 && id <= NUM_SERVOS) {
+    if (
+      sscanf(c, "%d:%d", &id, &ang) == 2 &&
+      id >= 1 &&
+      id <= NUM_SERVOS
+    ) {
+
       fijarObjetivo(id - 1, ang);
-      Serial.printf("%s -> %d\n", NOMBRE_SERVO[id - 1], objetivo[id - 1]);
+
+      responder(
+        "%s -> %d GRADOS",
+        NOMBRE_SERVO[id - 1],
+        objetivo[id - 1]
+      );
+
     } else {
-      Serial.println("COMANDO NO RECONOCIDO (escribe ? para ayuda)");
+
+      responder("COMANDO NO RECONOCIDO");
     }
   }
 }
 
-// Lee un flujo (Bluetooth o USB) y procesa cada linea completa
-void leerLineas(Stream &flujo, String &buf) {
+// =====================================
+// LECTURA BLUETOOTH Y USB
+// =====================================
+
+void leerLineas(
+  Stream &flujo,
+  String &buf,
+  bool &descartando
+) {
 
   while (flujo.available()) {
 
@@ -175,49 +377,96 @@ void leerLineas(Stream &flujo, String &buf) {
 
     if (ch == '\n' || ch == '\r') {
 
-      if (buf.length() > 0) {
+      if (!descartando && buf.length() > 0) {
         procesarLinea(buf);
-        buf = "";
       }
+
+      buf = "";
+      descartando = false;
     }
+
+    else if (descartando) {
+      // Ignorar linea demasiado larga
+    }
+
     else if (buf.length() < 48) {
       buf += ch;
     }
+
     else {
-      buf = "";   // linea demasiado larga o corrupta: descartar
+      buf = "";
+      descartando = true;
     }
   }
 }
 
 // =====================================
-// SETUP / LOOP
+// SETUP
 // =====================================
+
 void setup() {
 
   Serial.begin(115200);
 
+  delay(500);
+
+  // Leer la ultima posicion guardada (o HOME si es la primera vez)
+  cargarPosicion();
+
+  // Arrancar cada servo directamente en esa posicion
   for (int i = 0; i < NUM_SERVOS; i++) {
 
-    ledcAttach(PIN_SERVO[i], SERVO_FREQ, SERVO_RES);
+    ledcAttach(
+      PIN_SERVO[i],
+      SERVO_FREQ,
+      SERVO_RES
+    );
 
-    actual[i] = objetivo[i] = ANG_HOME[i];
     escribirServo(i, actual[i]);
   }
+
+  ultimoMovimiento = millis();
 
   SerialBT.begin(NOMBRE_BT);
 
   Serial.println("==============================");
   Serial.println(" BRAZO ROBOTICO 4 GDL");
-  Serial.print(" Bluetooth: ");
-  Serial.println(NOMBRE_BT);
   Serial.println("==============================");
-  Serial.println("Escribe ? para ver los comandos");
+
+  Serial.println("Bluetooth: BrazoRobot");
+
+  Serial.println("POSICION DE ARRANQUE (ultima guardada):");
+  for (int i = 0; i < NUM_SERVOS; i++) {
+    Serial.printf("%s: %d grados\n", NOMBRE_SERVO[i], actual[i]);
+  }
+
+  Serial.println("==============================");
+  Serial.println("Esperando comandos...");
+  Serial.println("Escribe ? para ver la ayuda");
 }
+
+// =====================================
+// LOOP
+// =====================================
 
 void loop() {
 
-  leerLineas(SerialBT, bufBT);    // ordenes desde App Inventor
-  leerLineas(Serial, bufUSB);     // ordenes desde el monitor serial (pruebas)
+  static bool descartandoBT = false;
+  static bool descartandoUSB = false;
+
+  leerLineas(
+    SerialBT,
+    bufBT,
+    descartandoBT
+  );
+
+  leerLineas(
+    Serial,
+    bufUSB,
+    descartandoUSB
+  );
 
   moverServos();
+
+  guardarPosicionSiHaceFalta();
 }
